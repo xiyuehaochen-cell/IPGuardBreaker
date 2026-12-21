@@ -4,15 +4,8 @@ using IPGuardBreaker.Models;
 
 namespace IPGuardBreaker.Core;
 
-public sealed record BlockResult(int ExecutablesMatched, int FiltersAdded, List<string> Warnings);
-
-/// <summary>
-/// Windows Filtering Platform (WFP) native blocker.
-/// Unlike Windows Defender Firewall, WFP custom sublayer BLOCK filters on
-/// ALE_AUTH_CONNECT_V4/V6 block BOTH direct/TUN traffic AND loopback (127.0.0.1) proxy traffic.
-/// Filters are persisted in BFE so they survive app exit and OS reboot until manually cleared.
-/// </summary>
-public sealed class WfpFirewallEngine
+// Persistent, app-specific WFP rules. Coverage is assessed by Protection after commit.
+internal sealed class WfpFirewallEngine : IRuleStore
 {
     public static readonly Guid ProviderKey = new("7E92A4C1-4B3D-4F18-9A6E-5C218D0F3B41");
     public static readonly Guid SubLayerKey = new("8F03B5D2-5C4E-4A29-8B7F-6D329E104C52");
@@ -35,129 +28,68 @@ public sealed class WfpFirewallEngine
     private const uint FWP_E_ALREADY_EXISTS = 0x80320009;
     private const uint FWP_E_FILTER_NOT_FOUND = 0x80320003;
 
-    public static List<string> ResolveTargetExecutables(IEnumerable<ProtectedTarget> targets)
+    private const uint FWPM_FILTER_FLAG_DISABLED = 0x20;
+
+    private static string BlobKey(IntPtr ptr)
     {
-        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var target in targets)
-        {
-            if (!target.Enabled || string.IsNullOrWhiteSpace(target.Path))
-                continue;
-
-            var cleanPath = Environment.ExpandEnvironmentVariables(target.Path.Trim());
-            if (target.IsDirectory)
-            {
-                if (!Directory.Exists(cleanPath))
-                    continue;
-
-                try
-                {
-                    foreach (var exe in Directory.EnumerateFiles(cleanPath, "*.exe", SearchOption.AllDirectories))
-                    {
-                        var fileName = Path.GetFileName(exe);
-                        if (fileName.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase) ||
-                            fileName.Equals("unins000.exe", StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-                        result.Add(Path.GetFullPath(exe));
-                    }
-                }
-                catch
-                {
-                    // Skip unreadable directories
-                }
-            }
-            else if (File.Exists(cleanPath))
-            {
-                result.Add(Path.GetFullPath(cleanPath));
-            }
-        }
-
-        return result.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+        if (ptr == IntPtr.Zero) throw new InvalidDataException("应用标识为空");
+        var blob = Marshal.PtrToStructure<FWP_BYTE_BLOB>(ptr);
+        if (blob.data == IntPtr.Zero || blob.size is 0 or > 131072)
+            throw new InvalidDataException("应用标识长度无效");
+        var bytes = new byte[blob.size];
+        Marshal.Copy(blob.data, bytes, 0, bytes.Length);
+        return Convert.ToBase64String(bytes);
     }
 
-    public int GetActiveBlockedFilterCount()
+    public string Resolve(string path)
+    {
+        CheckStatus(FwpmGetAppIdFromFileName0(path, out var ptr), "读取应用标识");
+        try { return BlobKey(ptr); }
+        finally { if (ptr != IntPtr.Zero) FwpmFreeMemory0(ref ptr); }
+    }
+
+    public RuleState Read()
     {
         IntPtr engine = OpenEngine();
-        try
-        {
-            return EnumerateOwnFilterIds(engine).Count;
-        }
-        finally
-        {
-            FwpmEngineClose0(engine);
-        }
+        try { return ReadRules(engine); }
+        finally { FwpmEngineClose0(engine); }
     }
 
-    public BlockResult BlockExecutables(IEnumerable<string> exePaths, string reason)
+    public void AddMissing(IReadOnlyDictionary<string, string> paths, string reason)
     {
-        var uniquePaths = exePaths
-            .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p))
-            .Select(Path.GetFullPath)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        var warnings = new List<string>();
+        if (paths.Count == 0) return;
         IntPtr engine = OpenEngine();
         bool inTransaction = false;
-
         try
         {
             CheckStatus(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
             inTransaction = true;
-
             EnsureProviderAndSubLayer(engine);
-
-            // Clean any stale filters from previous trips before re-adding fresh set
-            foreach (var oldId in EnumerateOwnFilterIds(engine))
+            var state = ReadRules(engine);
+            var processed = new HashSet<string>();
+            foreach (var (exe, expected) in paths)
             {
-                var delStatus = FwpmFilterDeleteById0(engine, oldId);
-                if (delStatus != ERROR_SUCCESS && delStatus != FWP_E_FILTER_NOT_FOUND)
-                {
-                    warnings.Add($"删除旧规则 {oldId} 失败: 0x{delStatus:X8}");
-                }
-            }
-
-            int filtersAdded = 0;
-            foreach (var exe in uniquePaths)
-            {
-                IntPtr appIdPtr = IntPtr.Zero;
-                var appIdStatus = FwpmGetAppIdFromFileName0(exe, out appIdPtr);
-                if (appIdStatus != ERROR_SUCCESS || appIdPtr == IntPtr.Zero)
-                {
-                    warnings.Add($"解析路径失败 ({Path.GetFileName(exe)}): 0x{appIdStatus:X8}");
-                    continue;
-                }
-
+                if (!processed.Add(expected)) continue;
+                var flags = state.For(expected);
+                if (flags == Families.Both) continue;
+                // Never delete old coverage to rebuild. Preserve it even if this transaction fails.
+                CheckStatus(FwpmGetAppIdFromFileName0(exe, out var appId), "复核应用标识");
                 try
                 {
-                    AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V4, appIdPtr, exe, reason, "IPv4");
-                    filtersAdded++;
-                    AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V6, appIdPtr, exe, reason, "IPv6");
-                    filtersAdded++;
+                    if (BlobKey(appId) != expected) throw new IOException($"程序路径发生变化 · {exe}");
+                    if (!flags.HasFlag(Families.V4))
+                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V4, appId, exe, reason, "IPv4");
+                    if (!flags.HasFlag(Families.V6))
+                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V6, appId, exe, reason, "IPv6");
                 }
-                finally
-                {
-                    FwpmFreeMemory0(ref appIdPtr);
-                }
+                finally { if (appId != IntPtr.Zero) FwpmFreeMemory0(ref appId); }
             }
-
             CheckStatus(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
             inTransaction = false;
-
-            return new BlockResult(uniquePaths.Count, filtersAdded, warnings);
-        }
-        catch
-        {
-            if (inTransaction)
-            {
-                FwpmTransactionAbort0(engine);
-            }
-            throw;
         }
         finally
         {
+            if (inTransaction) FwpmTransactionAbort0(engine);
             FwpmEngineClose0(engine);
         }
     }
@@ -172,7 +104,7 @@ public sealed class WfpFirewallEngine
             CheckStatus(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
             inTransaction = true;
 
-            var ids = EnumerateOwnFilterIds(engine);
+            var ids = ReadRules(engine).Rules.Select(r => r.Id);
             int removed = 0;
             foreach (var id in ids)
             {
@@ -201,27 +133,13 @@ public sealed class WfpFirewallEngine
         }
     }
 
-    /// <summary>
-    /// Diagnostic helper to validate P/Invoke struct layout and AppId resolution without admin rights.
-    /// </summary>
-    public static (int FilterStructSize, bool AppIdResolved) SelfTestStructLayout(string sampleExePath)
-    {
-        int size = Marshal.SizeOf<FWPM_FILTER0>();
-        bool resolved = false;
-        if (File.Exists(sampleExePath))
-        {
-            var st = FwpmGetAppIdFromFileName0(sampleExePath, out var ptr);
-            if (st == ERROR_SUCCESS && ptr != IntPtr.Zero)
-            {
-                resolved = true;
-                FwpmFreeMemory0(ref ptr);
-            }
-        }
-        return (size, resolved);
-    }
+    internal static bool LayoutOk => IntPtr.Size == 8 && Marshal.SizeOf<FWPM_FILTER0>() == 200 &&
+        Marshal.SizeOf<FWPM_FILTER_CONDITION0>() == 40 &&
+        Marshal.OffsetOf<FWPM_FILTER0>(nameof(FWPM_FILTER0.filterId)).ToInt32() == 176;
 
     private static IntPtr OpenEngine()
     {
+        if (!LayoutOk) throw new PlatformNotSupportedException("仅支持 Windows x64 结构布局");
         var status = FwpmEngineOpen0(null, RPC_C_AUTHN_WINNT, IntPtr.Zero, IntPtr.Zero, out var engine);
         CheckStatus(status, "FwpmEngineOpen0 (请以管理员身份运行)");
         return engine;
@@ -279,7 +197,7 @@ public sealed class WfpFirewallEngine
         string protoLabel)
     {
         IntPtr fName = Marshal.StringToHGlobalUni($"IPGuardBreaker Block [{protoLabel}] {Path.GetFileName(exePath)}");
-        IntPtr fDesc = Marshal.StringToHGlobalUni($"熔断拦截: {exePath} | 原因: {reason}");
+        IntPtr fDesc = Marshal.StringToHGlobalUni($"IPGuardBreaker · {Path.GetFileName(exePath)} · {protoLabel}");
         IntPtr providerKeyPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Guid>());
         IntPtr conditionPtr = Marshal.AllocHGlobal(Marshal.SizeOf<FWPM_FILTER_CONDITION0>());
 
@@ -325,9 +243,9 @@ public sealed class WfpFirewallEngine
         }
     }
 
-    private static List<ulong> EnumerateOwnFilterIds(IntPtr engine)
+    private static RuleState ReadRules(IntPtr engine)
     {
-        var ids = new List<ulong>();
+        var rules = new List<Rule>();
         CheckStatus(FwpmFilterCreateEnumHandle0(engine, IntPtr.Zero, out var enumHandle), "FwpmFilterCreateEnumHandle0");
 
         try
@@ -338,29 +256,35 @@ public sealed class WfpFirewallEngine
                 var status = FwpmFilterEnum0(engine, enumHandle, 256, out entriesPtr, out var count);
                 CheckStatus(status, "FwpmFilterEnum0");
 
-                if (count == 0 || entriesPtr == IntPtr.Zero)
-                    break;
+                if (entriesPtr == IntPtr.Zero) break;
 
                 try
                 {
+                    if (count == 0) break;
                     for (int i = 0; i < count; i++)
                     {
                         IntPtr filterPtr = Marshal.ReadIntPtr(entriesPtr, i * IntPtr.Size);
                         if (filterPtr == IntPtr.Zero)
                             continue;
 
-                        // Offset 40 = providerKey pointer on x64 FWPM_FILTER0
-                        IntPtr provPtr = Marshal.ReadIntPtr(filterPtr, 40);
-                        if (provPtr != IntPtr.Zero)
+                        var filter = Marshal.PtrToStructure<FWPM_FILTER0>(filterPtr);
+                        if (filter.providerKey == IntPtr.Zero ||
+                            Marshal.PtrToStructure<Guid>(filter.providerKey) != ProviderKey ||
+                            filter.subLayerKey != SubLayerKey) continue;
+                        var family = filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V4 ? Families.V4 :
+                            filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V6 ? Families.V6 : Families.None;
+                        string key = "";
+                        if (family != Families.None && (filter.flags & FWPM_FILTER_FLAG_DISABLED) == 0 &&
+                            (filter.flags & FWPM_FILTER_FLAG_PERSISTENT) != 0 &&
+                            filter.action.type == FWP_ACTION_BLOCK && filter.numFilterConditions == 1 &&
+                            filter.filterCondition != IntPtr.Zero)
                         {
-                            Guid provGuid = Marshal.PtrToStructure<Guid>(provPtr);
-                            if (provGuid == ProviderKey)
-                            {
-                                // Offset 176 = filterId (UINT64) on x64 FWPM_FILTER0
-                                ulong filterId = unchecked((ulong)Marshal.ReadInt64(filterPtr, 176));
-                                ids.Add(filterId);
-                            }
+                            var c = Marshal.PtrToStructure<FWPM_FILTER_CONDITION0>(filter.filterCondition);
+                            if (c.fieldKey == FWPM_CONDITION_ALE_APP_ID && c.matchType == FWP_MATCH_EQUAL &&
+                                c.conditionValue.type == FWP_BYTE_BLOB_TYPE)
+                                key = BlobKey(c.conditionValue.value);
                         }
+                        rules.Add(new Rule(filter.filterId, key, key.Length == 0 ? Families.None : family));
                     }
                 }
                 finally
@@ -374,7 +298,7 @@ public sealed class WfpFirewallEngine
             FwpmFilterDestroyEnumHandle0(engine, enumHandle);
         }
 
-        return ids;
+        return new RuleState(rules);
     }
 
     private static void CheckStatus(uint status, string operation)

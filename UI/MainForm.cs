@@ -6,16 +6,14 @@ using IPGuardBreaker.Models;
 
 namespace IPGuardBreaker.UI;
 
-public sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private readonly AppConfig _config;
-    private readonly WfpFirewallEngine _wfp = new();
+    private readonly Protection _protection = new(new WfpFirewallEngine());
     private readonly IpMonitorService _monitor;
 
     private ThemePalette _palette = ThemePalette.Light;
     private bool _isTripped;
-    private int _activeFilterCount;
-    private HashSet<string> _blockedExeSnapshot = new(StringComparer.OrdinalIgnoreCase);
     private bool _allowRealExit;
     private bool _suppressListCheckEvent;
     private bool _suppressAutoStartEvent;
@@ -100,32 +98,29 @@ public sealed class MainForm : Form
     private Icon? _currentTrayIcon;
     private TripAlertForm? _activeAlertForm;
 
-    public MainForm(bool startMinimized = false)
+    public MainForm(AppConfig config, bool startMinimized)
     {
         _startMinimizedPending = startMinimized;
-        _config = AppConfig.LoadOrCreateDefault();
-        _monitor = new IpMonitorService(() => _config, () => _isTripped);
-
+        _config = config;
+        _monitor = new IpMonitorService(config, () => _isTripped,
+            ct =>
+            {
+                var baseline = _config.BaselineIp;
+                return Task.Run(() => _network.ProbeAsync(baseline, ct), ct);
+            }, LocalAsync, SaveConfig);
         InitializeLayout();
         InitializeTray();
         InitializeTimers();
         BindEvents();
-        RefreshTargetList();
         RefreshWhitelistView();
-        RefreshHistoryView();
-        SyncInitialBreakerState();
-        SyncAutoStartCheckbox();
         SwitchPage(0);
-
-        _monitor.Start();
         ApplyTheme(_config.DarkMode);
         UpdateAllVisualStates();
-        AppendLog(
-            startMinimized
-                ? "开机静默启动完成，已驻留托盘（开启代理后将自动启动监控）。"
-                : "IPGuardBreaker v2.2.0 启动完成。",
-            Color.LightSkyBlue);
+        AppendLog($"IPGuardBreaker v{AppVersion.Number} · 正在核对系统规则。", Color.LightSkyBlue);
     }
+
+    // Called from the application message loop, including --minimized sessions.
+    internal void StartServices() => Run(InitializeAsync);
 
     protected override void SetVisibleCore(bool value)
     {
@@ -227,13 +222,13 @@ public sealed class MainForm : Form
         _lblBrand = new Label
         {
             Text = "IPGuardBreaker",
-            Font = new Font("Segoe UI", 13f, FontStyle.Bold),
+            Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
             AutoSize = true,
             Margin = new Padding(2, 0, 0, 4)
         };
         _lblBrandSub = new Label
         {
-            Text = "v2.2 · WFP 网络熔断卫士",
+            Text = $"v{AppVersion.Number} · 网络熔断卫士",
             Font = new Font("Microsoft YaHei UI", 8.2f),
             AutoSize = true,
             Margin = new Padding(3, 0, 0, 12)
@@ -320,7 +315,7 @@ public sealed class MainForm : Form
         };
         _lblDashSubtitle = new Label
         {
-            Text = "WFP 底层熔断引擎待命中：同时拦截直连、TUN 与 127.0.0.1 本地代理",
+            Text = "正在核对保护范围和系统规则",
             Font = new Font("Microsoft YaHei UI", 8.8f),
             AutoSize = true,
             Margin = new Padding(0)
@@ -332,6 +327,19 @@ public sealed class MainForm : Form
             Anchor = AnchorStyles.Right,
             Margin = new Padding(12, 8, 0, 0)
         };
+        header.RowCount = 3;
+        _health = CreateMutedLabel("正在检查监控服务…");
+        _health.Margin = new Padding(0, 6, 0, 1);
+        _health.Cursor = Cursors.Hand;
+        _health.Click += (_, _) => ShowDetails();
+        header.Controls.Add(_health, 0, 2);
+        header.Resize += (_, _) =>
+        {
+            int width = Math.Max(200, header.ClientSize.Width - 10);
+            _health.MaximumSize = new Size(width, 0);
+            _lblDashSubtitle.MaximumSize = new Size(Math.Max(150, width - _dashStatusBadge.Width - 16), 0);
+        };
+        header.SetColumnSpan(_health, 2);
         header.Controls.Add(_lblDashTitle, 0, 0);
         header.Controls.Add(_lblDashSubtitle, 0, 1);
         header.Controls.Add(_dashStatusBadge, 1, 0);
@@ -387,6 +395,7 @@ public sealed class MainForm : Form
 
         var cardBase = CreateRoundedCard(new Padding(16, 14, 16, 14));
         cardBase.AutoScroll = true;
+        cardCur.AutoScroll = true;
         var colBase = CreateVerticalStack();
         _lblBaselineHeader = CreateMutedLabel("锁定安全基准 IP");
         _lblBaselineIp = new Label
@@ -420,6 +429,7 @@ public sealed class MainForm : Form
         cardBase.Controls.Add(colBase);
 
         var cardDev = CreateRoundedCard(new Padding(16, 14, 16, 14));
+        cardDev.AutoScroll = true;
         var colDev = CreateVerticalStack();
         colDev.Controls.Add(CreateMutedLabel("连续偏离计数"), 0, 0);
         _lblDeviation = new Label
@@ -506,7 +516,7 @@ public sealed class MainForm : Form
     private Panel BuildTargetsPage()
     {
         var page = new Panel { BackColor = Color.Transparent };
-        var header = CreatePageHeader("受保护软件", "熔断触发时通过 WFP 底层规则彻底断网（同时拦截直连/TUN 与本地代理），并自动防范静默更新绕过");
+        var header = CreatePageHeader("受保护软件", "勾选项决定下次熔断范围。已生效的规则仅在手动恢复后移除。");
 
         var card = CreateRoundedCard(new Padding(14, 12, 14, 14));
         var toolbar = new FlowLayoutPanel
@@ -531,9 +541,14 @@ public sealed class MainForm : Form
         toolbar.Controls.AddRange([btnAddExe, btnAddDir, btnQuickScan, btnRemove]);
 
         _lvTargets = CreateCleanListView(checkBoxes: true);
-        _lvTargets.Columns.Add("保护对象", 250);
+        _lvTargets.ItemCheck += (_, e) =>
+        {
+            if (!_suppressListCheckEvent && _lvTargets.Items[e.Index].Tag == null) e.NewValue = CheckState.Unchecked;
+        };
+        _lvTargets.Columns.Add("保护对象", 230);
         _lvTargets.Columns.Add("类型", 70);
-        _lvTargets.Columns.Add("匹配 EXE", 90);
+        _lvTargets.Columns.Add("匹配数", 78);
+        _lvTargets.Columns.Add("本次规则", 136);
         _lvTargets.Columns.Add("路径", 480);
 
         card.Controls.Add(_lvTargets);
@@ -546,7 +561,7 @@ public sealed class MainForm : Form
     private Panel BuildWhitelistPage()
     {
         var page = new Panel { BackColor = Color.Transparent };
-        var header = CreatePageHeader("安全 IP 白名单", "适合拥有多个固定干净节点或单节点双出口负载均衡的场景，白名单内切换不误报");
+        var header = CreatePageHeader("安全 IP 白名单", "白名单模式仅信任下列条目。启用地区限制时，地区限制始终优先。");
 
         var modeCard = CreateRoundedCard(new Padding(16, 12, 16, 12));
         modeCard.Dock = DockStyle.Top;
@@ -628,7 +643,7 @@ public sealed class MainForm : Form
         var btnExport = CreateModernButton("导出 CSV", ButtonVariant.Secondary);
         var btnClear = CreateModernButton("清空历史", ButtonVariant.Secondary);
 
-        btnExport.Click += (_, _) => ExportHistoryCsv();
+        btnExport.Click += (_, _) => Run(() => { ExportHistoryCsv(); return Task.CompletedTask; });
         btnClear.Click += (_, _) =>
         {
             if (MessageBox.Show("确定清空所有 IP 历史记录吗？", "确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
@@ -731,7 +746,7 @@ public sealed class MainForm : Form
         };
         _chkInstantBareTrip = new CheckBox
         {
-            Text = "未开代理裸连运行受保护 AI 时 1 秒内立即瞬断（不等 3 次探测）",
+            Text = "发现未开代理且有受保护程序运行时，1 秒后复核并触发熔断",
             AutoSize = true,
             Checked = _config.InstantTripOnBareProtectedApp,
             Margin = new Padding(0, 0, 0, 8)
@@ -747,7 +762,7 @@ public sealed class MainForm : Form
         var rowRegion = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 0) };
         _chkBlockedRegion = new CheckBox
         {
-            Text = "高危禁区 0 容忍瞬断（国家/地区代码）：",
+            Text = "限制地区优先于白名单（两位地区代码）",
             AutoSize = true,
             Checked = _config.InstantTripOnBlockedRegion,
             Margin = new Padding(0, 5, 8, 4)
@@ -778,7 +793,7 @@ public sealed class MainForm : Form
         colC.Controls.Add(CreateSectionTitle("系统与启动行为"), 0, 0);
         _chkAutoStart = new CheckBox
         {
-            Text = "开机免 UAC 静默自启并驻留托盘（通过 Windows 最高权限任务计划实现）",
+            Text = "登录后在托盘启动（使用 Windows 管理员任务计划）",
             AutoSize = true,
             Margin = new Padding(0, 10, 0, 8)
         };
@@ -935,20 +950,14 @@ public sealed class MainForm : Form
         return t;
     }
 
-    private static ListView CreateCleanListView(bool checkBoxes)
+    private static ThemedListView CreateCleanListView(bool checkBoxes)
     {
-        var lv = new ListView
+        var lv = new ThemedListView
         {
-            Dock = DockStyle.Fill,
-            View = View.Details,
-            FullRowSelect = true,
-            CheckBoxes = checkBoxes,
-            GridLines = false,
-            BorderStyle = BorderStyle.None,
-            HeaderStyle = ColumnHeaderStyle.Nonclickable
+            CheckBoxes = checkBoxes
         };
-        // Generous row height via transparent 1x28 ImageList spacer
-        var spacer = new ImageList { ImageSize = new Size(1, 28) };
+        // Generous row height via transparent 1x30 ImageList spacer
+        var spacer = new ImageList { ImageSize = new Size(1, 30) };
         lv.SmallImageList = spacer;
         return lv;
     }
@@ -994,7 +1003,10 @@ public sealed class MainForm : Form
     {
         try
         {
-            ConfigureSplitterSafe(_shellSplit, 180, 560, 210, _config.OuterSplitterDistance);
+            double dpiScale = Math.Max(1.0, DeviceDpi / 96.0);
+            int defaultSideW = (int)(200 * dpiScale);
+            int minSideW = (int)(175 * dpiScale);
+            ConfigureSplitterSafe(_shellSplit, minSideW, 520, defaultSideW, _config.OuterSplitterDistance);
 
             int desiredDashTop = Math.Max(205, (int)(_dashSplit.Height * 0.48));
             ConfigureSplitterSafe(_dashSplit, 180, 120, desiredDashTop, _config.TopSplitterDistance);
@@ -1048,7 +1060,7 @@ public sealed class MainForm : Form
         _config.TopSplitterDistance = _dashSplit.SplitterDistance;
         _config.IpLeftSplitterDistance = _ipSplitLeft.SplitterDistance;
         _config.IpRightSplitterDistance = _ipSplitRight.SplitterDistance;
-        _config.Save();
+        SaveConfig();
     }
 
     private void HandleResetLayout()
@@ -1060,7 +1072,7 @@ public sealed class MainForm : Form
         _config.TopSplitterDistance = 0;
         _config.IpLeftSplitterDistance = 0;
         _config.IpRightSplitterDistance = 0;
-        _config.Save();
+        SaveConfig();
 
         if (WindowState == FormWindowState.Maximized)
             WindowState = FormWindowState.Normal;
@@ -1078,7 +1090,7 @@ public sealed class MainForm : Form
     private void HandleThemeToggle()
     {
         _config.DarkMode = !_config.DarkMode;
-        _config.Save();
+        SaveConfig();
         ApplyTheme(_config.DarkMode);
         UpdateAllVisualStates();
     }
@@ -1089,6 +1101,7 @@ public sealed class MainForm : Form
 
         BackColor = _palette.CanvasBg;
         _sidebarPanel.BackColor = _palette.SidebarBg;
+        ApplyThemeRecursive(_sidebarPanel, _palette.SidebarBg);
         _contentHost.BackColor = _palette.CanvasBg;
         _lblBrand.ForeColor = _palette.TextPrimary;
         _lblBrandSub.ForeColor = _palette.TextMuted;
@@ -1120,21 +1133,46 @@ public sealed class MainForm : Form
         foreach (var page in _pages)
         {
             page.BackColor = _palette.CanvasBg;
-            ApplyThemeRecursive(page);
+            ApplyThemeRecursive(page, _palette.CanvasBg);
         }
 
         _lblDashTitle.ForeColor = _palette.TextPrimary;
+        _lblDashTitle.BackColor = _palette.CanvasBg;
         _lblDashSubtitle.ForeColor = _palette.TextMuted;
+        _lblDashSubtitle.BackColor = _palette.CanvasBg;
+        _health.BackColor = _palette.CanvasBg;
         _lblCurrentIp.ForeColor = _palette.TextPrimary;
+        _lblCurrentIp.BackColor = _palette.CardBg;
+        _lblCurrentGeo.BackColor = _palette.CardBg;
         _lblProxyChannel.ForeColor = _palette.TextMuted;
+        _lblProxyChannel.BackColor = _palette.CardBg;
         _lblBaselineIp.ForeColor = _palette.Accent;
+        _lblBaselineIp.BackColor = _palette.CardBg;
         _lblBaselineGeo.ForeColor = _palette.TextMuted;
+        _lblBaselineGeo.BackColor = _palette.CardBg;
         _lblWhitelistPreview.ForeColor = _palette.Accent;
+        _lblWhitelistPreview.BackColor = _palette.CardBg;
+        _lblDeviation.BackColor = _palette.CardBg;
         _lblLastCheck.ForeColor = _palette.TextMuted;
+        _lblLastCheck.BackColor = _palette.CardBg;
         _lblHistoryStats.ForeColor = _palette.TextPrimary;
+        _lblHistoryStats.BackColor = _palette.CardBg;
+        _lblBrand.BackColor = _palette.SidebarBg;
+        _lblBrandSub.BackColor = _palette.SidebarBg;
 
         _rtbMiniLog.BackColor = Color.FromArgb(15, 23, 42);
         _rtbFullLog.BackColor = Color.FromArgb(15, 23, 42);
+        ApplyNativeControlTheme(_rtbMiniLog, true);
+        ApplyNativeControlTheme(_rtbFullLog, true);
+
+        if (_trayIcon?.ContextMenuStrip != null)
+        {
+            _trayIcon.ContextMenuStrip.Renderer = new ToolStripProfessionalRenderer(new ThemedMenuColorTable(_palette));
+            _trayIcon.ContextMenuStrip.BackColor = _palette.CardBg;
+            _trayIcon.ContextMenuStrip.ForeColor = _palette.TextPrimary;
+            foreach (ToolStripItem item in _trayIcon.ContextMenuStrip.Items)
+                item.ForeColor = _palette.TextPrimary;
+        }
 
         if (IsHandleCreated)
         {
@@ -1146,34 +1184,54 @@ public sealed class MainForm : Form
         RefreshHistoryView();
     }
 
-    private void ApplyThemeRecursive(Control parent)
+    private void ApplyThemeRecursive(Control parent, Color surfaceBg)
     {
         foreach (Control c in parent.Controls)
         {
             if (c == _rtbMiniLog || c == _rtbFullLog || c is ModernButton or StatusBadge or NavButton)
                 continue;
 
-            if (c is ListView lv)
+            Color childSurface = surfaceBg;
+            if (c is RoundedCard rc)
+            {
+                childSurface = _palette.CardBg;
+                rc.BackColor = _palette.CardBg;
+                rc.FillColor = _palette.CardBg;
+                rc.BorderColor = _palette.CardBorder;
+                ApplyNativeControlTheme(rc, _palette.IsDark);
+            }
+            else if (c is ThemedListView tlv)
+            {
+                tlv.ApplyPalette(_palette);
+            }
+            else if (c is ListView lv)
             {
                 lv.BackColor = _palette.CardBg;
                 lv.ForeColor = _palette.TextPrimary;
+                ApplyNativeControlTheme(lv, _palette.IsDark);
             }
             else if (c is TextBox tb)
             {
                 tb.BackColor = _palette.InputBg;
                 tb.ForeColor = _palette.TextPrimary;
+                tb.BorderStyle = BorderStyle.FixedSingle;
+                ApplyNativeControlTheme(tb, _palette.IsDark);
             }
             else if (c is NumericUpDown nud)
             {
                 nud.BackColor = _palette.InputBg;
                 nud.ForeColor = _palette.TextPrimary;
+                nud.BorderStyle = BorderStyle.FixedSingle;
+                ApplyNativeControlTheme(nud, _palette.IsDark);
             }
             else if (c is CheckBox cb)
             {
+                cb.BackColor = surfaceBg;
                 cb.ForeColor = _palette.TextPrimary;
             }
             else if (c is Label lbl && lbl != _lblCurrentIp && lbl != _lblCurrentGeo && lbl != _lblBaselineIp && lbl != _lblWhitelistPreview && lbl != _lblDeviation)
             {
+                lbl.BackColor = surfaceBg;
                 var tag = lbl.Tag as string;
                 lbl.ForeColor = tag switch
                 {
@@ -1182,20 +1240,29 @@ public sealed class MainForm : Form
                     _ => _palette.TextSecondary
                 };
             }
-            else if (c is FlowLayoutPanel or TableLayoutPanel && c.Parent is RoundedCard rcParent)
+            else if (c is Panel or FlowLayoutPanel or TableLayoutPanel && c is not SplitContainer)
             {
-                c.BackColor = rcParent.FillColor;
+                c.BackColor = surfaceBg;
+                if (c is ScrollableControl sc && sc.AutoScroll)
+                    ApplyNativeControlTheme(c, _palette.IsDark);
             }
 
-            if (c.HasChildren)
-                ApplyThemeRecursive(c);
+            if (c.HasChildren && c is not NumericUpDown)
+                ApplyThemeRecursive(c, childSurface);
         }
+    }
+
+    private static void ApplyNativeControlTheme(Control c, bool dark)
+    {
+        if (!c.IsHandleCreated) return;
+        _ = SetWindowTheme(c.Handle, dark ? "DarkMode_Explorer" : "Explorer", null);
     }
 
     private void InitializeTray()
     {
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开主界面", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("保护状态详情", null, (_, _) => ShowDetails());
         menu.Items.Add(new ToolStripSeparator());
         _trayMenuRestore = new ToolStripMenuItem("手动恢复网络", null, (_, _) => HandleManualRestore());
         _trayMenuGrace = new ToolStripMenuItem("换节点宽限 (30秒)", null, (_, _) => HandleGraceButtonClick());
@@ -1209,7 +1276,7 @@ public sealed class MainForm : Form
         _trayIcon = new NotifyIcon
         {
             ContextMenuStrip = menu,
-            Text = "IPGuardBreaker v2.2",
+            Text = $"IPGuardBreaker v{AppVersion.Number}",
             Visible = true
         };
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
@@ -1221,13 +1288,14 @@ public sealed class MainForm : Form
         _uiTickTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         _uiTickTimer.Tick += (_, _) =>
         {
-            if (_monitor.IsInGracePeriod)
-                UpdateAllVisualStates();
+            if (_ready && !Busy && !_restoring && Interlocked.Exchange(ref _inventoryDirty, 0) != 0)
+                Poll(force: true);
+            UpdateAllVisualStates();
         };
         _uiTickTimer.Start();
 
         _antiUpdateTimer = new System.Windows.Forms.Timer { Interval = 10000 };
-        _antiUpdateTimer.Tick += (_, _) => CheckForNewExecutablesDuringTrip();
+        _antiUpdateTimer.Tick += (_, _) => Poll();
         _antiUpdateTimer.Start();
     }
 
@@ -1241,41 +1309,30 @@ public sealed class MainForm : Form
         _btnSidePrepareClose.Click += (_, _) => HandlePrepareCloseProxy();
         _btnSideTheme.Click += (_, _) => HandleThemeToggle();
         _btnSideResetLayout.Click += (_, _) => HandleResetLayout();
-        _btnCheckNow.Click += async (_, _) =>
-        {
-            _btnCheckNow.Enabled = false;
-            try
-            {
-                await _monitor.CheckNowAsync(evaluateTrip: _monitor.IsRunning && !_monitor.IsInGracePeriod);
-            }
-            finally
-            {
-                _btnCheckNow.Enabled = true;
-            }
-        };
+        _btnCheckNow.Click += (_, _) => Run(CheckManualAsync);
 
-        _numMaxDeviations.ValueChanged += (_, _) => { _config.MaxAllowedDeviations = (int)_numMaxDeviations.Value; _config.Save(); UpdateAllVisualStates(); };
-        _numIntervalSec.ValueChanged += (_, _) => { _config.CheckIntervalSeconds = (int)_numIntervalSec.Value; _config.Save(); };
-        _numGraceSec.ValueChanged += (_, _) => { _config.SwitchNodeGraceSeconds = (int)_numGraceSec.Value; _config.Save(); UpdateAllVisualStates(); };
-        _chkCountNetErr.CheckedChanged += (_, _) => { _config.CountNetworkErrorAsDeviation = _chkCountNetErr.Checked; _config.Save(); };
-        _chkMinimizeTray.CheckedChanged += (_, _) => { _config.MinimizeToTrayOnClose = _chkMinimizeTray.Checked; _config.Save(); };
+        _numMaxDeviations.ValueChanged += (_, _) => { _config.MaxAllowedDeviations = (int)_numMaxDeviations.Value; SaveConfig(); UpdateAllVisualStates(); };
+        _numIntervalSec.ValueChanged += (_, _) => { _config.CheckIntervalSeconds = (int)_numIntervalSec.Value; SaveConfig(); };
+        _numGraceSec.ValueChanged += (_, _) => { _config.SwitchNodeGraceSeconds = (int)_numGraceSec.Value; SaveConfig(); UpdateAllVisualStates(); };
+        _chkCountNetErr.CheckedChanged += (_, _) => { _config.CountNetworkErrorAsDeviation = _chkCountNetErr.Checked; SaveConfig(); };
+        _chkMinimizeTray.CheckedChanged += (_, _) => { _config.MinimizeToTrayOnClose = _chkMinimizeTray.Checked; SaveConfig(); };
         _chkAutoStandby.CheckedChanged += (_, _) =>
         {
             _config.AutoStandbyWhenNoProxy = _chkAutoStandby.Checked;
-            _config.Save();
+            SaveConfig();
             AppendLog(_config.AutoStandbyWhenNoProxy ? "已启用代理感知自动待机。" : "已切换为持续监控。", Color.LightSkyBlue);
             UpdateAllVisualStates();
         };
         _chkInstantBareTrip.CheckedChanged += (_, _) =>
         {
             _config.InstantTripOnBareProtectedApp = _chkInstantBareTrip.Checked;
-            _config.Save();
+            SaveConfig();
             AppendLog(_config.InstantTripOnBareProtectedApp ? "已启用未开代理裸连瞬断。" : "已关闭裸连瞬断。", Color.Gold);
         };
         _chkBlockedRegion.CheckedChanged += (_, _) =>
         {
             _config.InstantTripOnBlockedRegion = _chkBlockedRegion.Checked;
-            _config.Save();
+            SaveConfig();
         };
         _txtBlockedCodes.Leave += (_, _) =>
         {
@@ -1284,435 +1341,60 @@ public sealed class MainForm : Form
                 .Select(s => s.Trim().ToUpperInvariant())
                 .Distinct());
             _txtBlockedCodes.Text = normalized;
+            if (normalized.Length > 0 && normalized.Split(',').Any(c => c.Length != 2 || !c.All(char.IsAsciiLetter)))
+            {
+                _txtBlockedCodes.Text = _config.BlockedCountryCodes;
+                AppendLog("地区代码应为两个英文字母。已保留之前的设置。", Color.SandyBrown);
+                return;
+            }
             _config.BlockedCountryCodes = normalized;
-            _config.Save();
+            SaveConfig();
         };
 
         void SyncWhitelistToggle(bool value)
         {
+            if (_config.UseWhitelistMode == value) return;
             _config.UseWhitelistMode = value;
             if (_chkWhitelistMode.Checked != value) _chkWhitelistMode.Checked = value;
             if (_chkWhitelistModeQuick.Checked != value) _chkWhitelistModeQuick.Checked = value;
 
-            if (_config.UseWhitelistMode && _config.Whitelist.Count == 0 && !string.IsNullOrWhiteSpace(_config.BaselineIp))
+            if (value && !_config.TrustListInitialized && _config.Whitelist.Count == 0 &&
+                _monitor.Current is { } active && active.IpAddress == _config.BaselineIp && TrustPolicy.CanTrust(_config, active))
             {
-                _config.Whitelist.Add(new WhitelistIpEntry
-                {
-                    Ip = _config.BaselineIp,
-                    GeoLabel = _config.BaselineGeoLabel ?? "",
-                    Note = "原基准 IP",
-                    AddedAt = DateTime.Now
-                });
+                _config.SetBaseline(active.IpAddress!, active.GeoInfo?.DisplayLabel, "首次启用时已确认的基准", active.CheckedAt);
                 RefreshWhitelistView();
             }
-            _config.Save();
+            if (value) _config.TrustListInitialized = true;
+            _monitor.ResetDeviationCount();
+            SaveConfig();
             AppendLog(_config.UseWhitelistMode ? $"已切换为多 IP 安全白名单模式（当前 {_config.Whitelist.Count} 个 IP）。" : "已切换为单基准严锁模式。", Color.LightSkyBlue);
             UpdateAllVisualStates();
         }
 
         _chkWhitelistMode.CheckedChanged += (_, _) => SyncWhitelistToggle(_chkWhitelistMode.Checked);
         _chkWhitelistModeQuick.CheckedChanged += (_, _) => SyncWhitelistToggle(_chkWhitelistModeQuick.Checked);
-        _chkAutoStart.CheckedChanged += (_, _) => HandleAutoStartToggle();
+        _chkAutoStart.CheckedChanged += (_, _) => { if (!_suppressAutoStartEvent) Run(() => AutoStartAsync(true)); };
 
         _lvTargets.ItemChecked += (_, e) =>
         {
             if (_suppressListCheckEvent || e.Item.Tag is not ProtectedTarget target) return;
             target.Enabled = e.Item.Checked;
-            _config.Save();
+            SaveConfig();
+            ScheduleScan();
+            if (_isTripped && target.Enabled)
+                BeginInvoke(() => OfferReapplyIfTripped([target]));
         };
-
-        _monitor.BaselineAutoLocked += (ip, geo) => BeginInvoke(() =>
+        _monitor.ProbeCompleted += OnProbeCompletedUi;
+        _monitor.TripTriggered += request => Run(() => TripAsync(request));
+        _monitor.Changed += () => { RefreshWhitelistView(); RefreshHistoryView(); UpdateAllVisualStates(); };
+        _monitor.Notice += message =>
         {
-            AppendLog($"已自动锁定首个安全基准 IP: {ip} [{geo}]", Color.LightSkyBlue);
-            AppConfig.AppendAuditLog($"自动锁定基准 IP: {ip} [{geo}]");
-            RefreshWhitelistView();
+            if (_closing) return;
+            AppendLog(message, _monitor.Fault != null ? Color.Tomato : Color.LightSkyBlue);
+            AppConfig.AppendAuditLog(message);
+            if (_monitor.Fault != null) Notify("监控意外停止", message, ToolTipIcon.Error);
             UpdateAllVisualStates();
-        });
-
-        _monitor.ProbeCompleted += (result, deviations) => BeginInvoke(() => OnProbeCompletedUi(result, deviations));
-        _monitor.TripTriggered += (reason, _) => BeginInvoke(() => TriggerCircuitBreaker(reason, isManual: false));
-
-        _monitor.StandbyStateChanged += (standingBy, reason) => BeginInvoke(() =>
-        {
-            AppendLog(reason, standingBy ? Color.Silver : Color.LightGreen);
-            AppConfig.AppendAuditLog(reason);
-            if (standingBy)
-            {
-                _lblCurrentIp.Text = "待机中";
-                _lblCurrentGeo.Text = "归属地: --";
-                _lblProxyChannel.Text = "通道: 未开代理 (静默待机)";
-            }
-            else if (!reason.Contains("持续监控"))
-            {
-                _trayIcon.ShowBalloonTip(
-                    3500,
-                    reason.StartsWith("⚠️") ? "检测到未开代理运行 AI" : "代理已开启 · 自动启动监控",
-                    reason,
-                    reason.StartsWith("⚠️") ? ToolTipIcon.Warning : ToolTipIcon.Info);
-            }
-            UpdateAllVisualStates();
-        });
-
-        _monitor.GracePeriodEnded += (lockedIp, lockedGeo) => BeginInvoke(() =>
-        {
-            var msg = !string.IsNullOrWhiteSpace(lockedIp)
-                ? $"换节点宽限结束，已自动锁定新基准 IP: {lockedIp} [{lockedGeo ?? "未知"}]，恢复全程保护。"
-                : "换节点宽限结束，已恢复全程监控保护。";
-            AppendLog(msg, Color.LightGreen);
-            AppConfig.AppendAuditLog(msg);
-            _trayIcon.ShowBalloonTip(4000, "换节点宽限结束", msg, ToolTipIcon.Info);
-            RefreshWhitelistView();
-            UpdateAllVisualStates();
-        });
-
-        _monitor.HistoryRecorded += _ => BeginInvoke(RefreshHistoryView);
-    }
-
-    private void SyncInitialBreakerState()
-    {
-        try
-        {
-            _activeFilterCount = _wfp.GetActiveBlockedFilterCount();
-            if (_activeFilterCount > 0)
-            {
-                _isTripped = true;
-                _blockedExeSnapshot = new HashSet<string>(WfpFirewallEngine.ResolveTargetExecutables(_config.Targets), StringComparer.OrdinalIgnoreCase);
-                _config.BreakerTrippedPersisted = true;
-                _config.Save();
-                AppendLog($"检测到系统底层仍有 {_activeFilterCount} 条持久化 WFP 熔断规则生效中，等待手动恢复。", Color.OrangeRed);
-            }
-            else if (_config.BreakerTrippedPersisted)
-            {
-                _config.BreakerTrippedPersisted = false;
-                _config.Save();
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"读取 WFP 熔断状态失败: {ex.Message}", Color.OrangeRed);
-        }
-    }
-
-    private void CheckForNewExecutablesDuringTrip()
-    {
-        if (!_isTripped) return;
-        try
-        {
-            var currentExes = WfpFirewallEngine.ResolveTargetExecutables(_config.Targets);
-            var newlyAppeared = currentExes.Where(e => !_blockedExeSnapshot.Contains(e)).ToList();
-            if (newlyAppeared.Count == 0) return;
-
-            var blockResult = _wfp.BlockExecutables(currentExes, _config.LastTripReason ?? "熔断期间防更新绕过自动补齐");
-            int killed = TcpConnectionTerminator.TerminateConnectionsForExecutables(newlyAppeared);
-            _blockedExeSnapshot = new HashSet<string>(currentExes, StringComparer.OrdinalIgnoreCase);
-            _activeFilterCount = blockResult.FiltersAdded;
-
-            var names = string.Join(", ", newlyAppeared.Select(Path.GetFileName));
-            var msg = $"防更新绕过：检测到目录新增程序 ({names})，已自动补齐 WFP 规则并断开 {killed} 条连接。";
-            AppendLog(msg, Color.Gold);
-            AppConfig.AppendAuditLog(msg);
-            RefreshTargetList();
-            UpdateAllVisualStates();
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"防更新绕过补齐规则失败: {ex.Message}", Color.SandyBrown);
-        }
-    }
-
-    private void OnProbeCompletedUi(IpProbeResult result, int deviations)
-    {
-        _lblLastCheck.Text = $"最近检测: {result.CheckedAt:HH:mm:ss}";
-        _lblProxyChannel.Text = $"通道: {result.ProxyChannel}";
-
-        if (result.Success && !string.IsNullOrWhiteSpace(result.IpAddress))
-        {
-            _lblCurrentIp.Text = result.IpAddress;
-            var geoText = result.GeoInfo?.DisplayLabel ?? "归属地未知";
-            var cc = result.GeoInfo?.CountryCode ?? "";
-            bool isBlockedCountry = !string.IsNullOrWhiteSpace(cc) && _config.GetBlockedCountrySet().Contains(cc);
-            _lblCurrentGeo.Text = isBlockedCountry ? $"禁区告警: {geoText}" : geoText;
-            _lblCurrentGeo.ForeColor = isBlockedCountry ? _palette.Danger : _palette.Success;
-
-            if (!_isTripped && !_monitor.IsInGracePeriod && deviations > 0)
-            {
-                AppendLog($"IP 偏离告警 ({deviations}/{_config.MaxAllowedDeviations + 1})：当前 {result.IpAddress} [{geoText}] ({result.ProxyChannel})", Color.Gold);
-                AppConfig.AppendAuditLog($"IP偏离({deviations}/{_config.MaxAllowedDeviations + 1}): 当前={result.IpAddress} [{geoText}], 通道={result.ProxyChannel}");
-
-                if (deviations <= _config.MaxAllowedDeviations)
-                {
-                    _trayIcon.ShowBalloonTip(
-                        4000,
-                        "IP 偏离告警",
-                        $"当前出口 IP {result.IpAddress} [{geoText}] 不在安全基准内，连续第 {deviations} 次（超过 {_config.MaxAllowedDeviations} 次将自动熔断）",
-                        ToolTipIcon.Warning);
-                }
-            }
-        }
-        else
-        {
-            _lblCurrentIp.Text = "探测失败";
-            _lblCurrentGeo.Text = "--";
-            _lblCurrentGeo.ForeColor = _palette.Warning;
-            AppendLog($"探测失败 ({result.ProxyChannel}): {result.ErrorMessage}", Color.SandyBrown);
-        }
-
-        UpdateAllVisualStates();
-    }
-
-    private void TriggerCircuitBreaker(string reason, bool isManual)
-    {
-        if (_isTripped && !isManual) return;
-
-        try
-        {
-            var exes = WfpFirewallEngine.ResolveTargetExecutables(_config.Targets);
-            if (exes.Count == 0)
-            {
-                MessageBox.Show("当前没有启用的有效保护软件路径，无法执行熔断。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-
-            var blockResult = _wfp.BlockExecutables(exes, reason);
-            int killedSockets = TcpConnectionTerminator.TerminateConnectionsForExecutables(exes);
-
-            _isTripped = true;
-            _activeFilterCount = blockResult.FiltersAdded;
-            _blockedExeSnapshot = new HashSet<string>(exes, StringComparer.OrdinalIgnoreCase);
-
-            _config.BreakerTrippedPersisted = true;
-            _config.LastTripReason = reason;
-            _config.LastTrippedAt = DateTime.Now;
-            _config.Save();
-
-            IpHistoryStore.Add(new IpHistoryEntry
-            {
-                EventType = isManual ? "手动熔断" : "自动熔断",
-                PreviousIp = _config.BaselineIp ?? "",
-                CurrentIp = _monitor.LastDetectedIp ?? "未知",
-                GeoLabel = _monitor.LastDetectedGeo?.DisplayLabel ?? "",
-                ProxyChannel = _monitor.LastProxyChannel,
-                Detail = $"{reason} | 拦截 {blockResult.ExecutablesMatched} 个程序，断开 {killedSockets} 条连接"
-            });
-            RefreshHistoryView();
-
-            AppendLog("============================================================", Color.OrangeRed);
-            AppendLog($"已触发熔断！原因: {reason}", Color.OrangeRed);
-            AppendLog($"已拦截 {blockResult.ExecutablesMatched} 个程序（{blockResult.FiltersAdded} 条持久化 WFP 规则），断开 {killedSockets} 条活动 TCP 连接。", Color.Tomato);
-            AppendLog("网络已持久锁定，仅在点击【手动恢复网络】后解除。", Color.Gold);
-            AppendLog("============================================================", Color.OrangeRed);
-
-            foreach (var warn in blockResult.Warnings)
-                AppendLog($"  [提示] {warn}", Color.SandyBrown);
-
-            AppConfig.AppendAuditLog($"[TRIP] 原因={reason} | EXEs={blockResult.ExecutablesMatched} | WFP规则={blockResult.FiltersAdded} | 断开TCP={killedSockets}");
-
-            _trayIcon.ShowBalloonTip(
-                8000,
-                "已自动熔断受保护软件网络！",
-                $"{reason}\n已断网 {blockResult.ExecutablesMatched} 个程序并切断 {killedSockets} 条连接。请确认节点稳定后手动恢复。",
-                ToolTipIcon.Error);
-
-            UpdateAllVisualStates();
-
-            if (!isManual)
-            {
-                ShowTopmostTripAlert(reason, blockResult.ExecutablesMatched, blockResult.FiltersAdded, killedSockets);
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"执行熔断失败: {ex.Message}", Color.Red);
-            MessageBox.Show($"执行 WFP 熔断失败：\n{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
-
-    private void HandleManualTrip()
-    {
-        var res = MessageBox.Show(
-            "确定立即手动熔断受保护软件的网络吗？\n\n熔断后目标程序将被彻底断网（直连、TUN 及本地代理均被拦截），直到您手动点击【手动恢复网络】。",
-            "确认手动熔断",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning);
-
-        if (res == DialogResult.Yes)
-            TriggerCircuitBreaker("用户手动触发紧急熔断", isManual: true);
-    }
-
-    private void HandleGraceButtonClick()
-    {
-        if (_isTripped)
-        {
-            MessageBox.Show("当前正处于【已熔断】状态，请先切好稳定节点后点击【手动恢复网络】。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        if (_monitor.IsInGracePeriod)
-        {
-            _monitor.EndGracePeriodNow(applyAutoLock: true);
-            return;
-        }
-
-        int sec = _config.SwitchNodeGraceSeconds;
-        _monitor.StartGracePeriod(sec, autoLockNewIp: true);
-        if (!_monitor.IsRunning) _monitor.Start();
-
-        AppendLog($"已开启换节点宽限模式 ({sec} 秒)，倒计时结束后自动锁定新 IP。", Color.Violet);
-        AppConfig.AppendAuditLog($"开启换节点宽限 ({sec}秒)");
-        _trayIcon.ShowBalloonTip(3000, $"换节点宽限已开启 ({sec}秒)", "可安心切换 Clash 节点，宽限结束后自动锁定新节点 IP。", ToolTipIcon.Info);
-        UpdateAllVisualStates();
-    }
-
-    private void HandleManualRestore()
-    {
-        if (!_isTripped) return;
-
-        var curIp = _monitor.LastDetectedIp ?? "未知";
-        var curGeo = _monitor.LastDetectedGeo?.DisplayLabel ?? "未知归属地";
-        var isAllowed = !string.IsNullOrWhiteSpace(_monitor.LastDetectedIp) && _config.IsIpAllowed(curIp);
-
-        string prompt = isAllowed
-            ? $"当前出口 IP ({curIp} [{curGeo}]) 在安全基准/白名单内。\n\n确定解除 WFP 断网规则并恢复网络吗？"
-            : $"注意：当前出口 IP ({curIp} [{curGeo}]) 与当前安全基准/白名单不一致！\n\n" +
-              "• 点【是(Y)】：恢复网络，并将当前 IP 设为新安全基准（白名单模式下同步加入）\n" +
-              "• 点【否(N)】：仅恢复网络（保留原基准/白名单）\n" +
-              "• 点【取消】：继续保持断网状态";
-
-        DialogResult choice;
-        if (isAllowed)
-        {
-            if (MessageBox.Show(prompt, "确认手动恢复网络", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            choice = DialogResult.No;
-        }
-        else
-        {
-            choice = MessageBox.Show(prompt, "确认手动恢复网络", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning);
-            if (choice == DialogResult.Cancel) return;
-        }
-
-        try
-        {
-            int removed = _wfp.UnblockAll();
-            _isTripped = false;
-            _activeFilterCount = 0;
-            _blockedExeSnapshot.Clear();
-            _monitor.ResetDeviationCount();
-            _config.BreakerTrippedPersisted = false;
-
-            if (choice == DialogResult.Yes && !string.IsNullOrWhiteSpace(_monitor.LastDetectedIp))
-            {
-                _config.BaselineIp = _monitor.LastDetectedIp;
-                _config.BaselineGeoLabel = _monitor.LastDetectedGeo?.DisplayLabel;
-                _config.BaselineLockedAt = DateTime.Now;
-                if (_config.UseWhitelistMode && !_config.Whitelist.Any(w => string.Equals(w.Ip, _monitor.LastDetectedIp, StringComparison.OrdinalIgnoreCase)))
-                {
-                    _config.Whitelist.Add(new WhitelistIpEntry { Ip = _monitor.LastDetectedIp, GeoLabel = _monitor.LastDetectedGeo?.DisplayLabel ?? "", Note = "恢复时加入", AddedAt = DateTime.Now });
-                    RefreshWhitelistView();
-                }
-            }
-            _config.Save();
-
-            IpHistoryStore.Add(new IpHistoryEntry { EventType = "手动恢复", PreviousIp = "", CurrentIp = curIp, GeoLabel = curGeo, ProxyChannel = _monitor.LastProxyChannel, Detail = $"清除 {removed} 条 WFP 规则" });
-            RefreshHistoryView();
-
-            AppendLog($"手动恢复网络成功！已清理 {removed} 条 WFP 拦截规则。", Color.LightGreen);
-            AppConfig.AppendAuditLog($"[RESTORE] 手动恢复网络，清理 WFP 规则={removed}，基准IP={_config.BaselineIp}");
-            _trayIcon.ShowBalloonTip(4000, "网络已手动恢复", $"已解除 {removed} 条 WFP 拦截规则。", ToolTipIcon.Info);
-            UpdateAllVisualStates();
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"恢复网络失败: {ex.Message}", Color.Red);
-            MessageBox.Show($"清理 WFP 规则失败：\n{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
-    }
-
-    private void HandleLockBaseline()
-    {
-        if (string.IsNullOrWhiteSpace(_monitor.LastDetectedIp))
-        {
-            MessageBox.Show("尚未获取到有效出口 IP，请先点【立即检测】或确认代理已开启。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var prevIp = _config.BaselineIp ?? "";
-        var geo = _monitor.LastDetectedGeo?.DisplayLabel ?? "";
-        _config.BaselineIp = _monitor.LastDetectedIp;
-        _config.BaselineGeoLabel = geo;
-        _config.BaselineLockedAt = DateTime.Now;
-        _config.Save();
-        _monitor.ResetDeviationCount();
-
-        IpHistoryStore.Add(new IpHistoryEntry { EventType = "锁定基准", PreviousIp = prevIp, CurrentIp = _config.BaselineIp, GeoLabel = geo, ProxyChannel = _monitor.LastProxyChannel, Detail = "用户手动锁定安全基准 IP" });
-        RefreshHistoryView();
-
-        AppendLog($"已手动锁定安全基准 IP: {_config.BaselineIp} [{geo}]", Color.LightSkyBlue);
-        AppConfig.AppendAuditLog($"手动锁定基准 IP: {_config.BaselineIp} [{geo}]");
-        UpdateAllVisualStates();
-    }
-
-    private void ToggleMonitoring()
-    {
-        if (_monitor.IsRunning)
-        {
-            _monitor.Stop();
-            AppendLog("监控已手动暂停。", Color.Silver);
-        }
-        else
-        {
-            _monitor.ResetDeviationCount();
-            _monitor.Start();
-            AppendLog("监控已恢复运行。", Color.LightGreen);
-        }
-        UpdateAllVisualStates();
-    }
-
-    private void HandlePrepareCloseProxy()
-    {
-        var running = ProxyStateDetector.FindRunningActiveProtectedApps(_config.Targets);
-        if (running.Count == 0)
-        {
-            _monitor.ResetDeviationCount();
-            AppendLog("收工检查通过：当前无受保护 AI 软件运行，可安全关闭 Clash 代理。", Color.LightGreen);
-            MessageBox.Show("当前没有检测到任何受保护的 AI 软件在运行！\n\n现在可以放心关闭 Clash 代理，程序将自动进入静默待机，不会误熔断。", "准备关代理 — 检查通过", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var listText = string.Join("\n", running.Select(n => $"  • {n}"));
-        var res = MessageBox.Show(
-            $"检测到以下受保护软件仍在运行：\n\n{listText}\n\n" +
-            "如果现在直接关闭 Clash，防裸连瞬断会立即触发熔断。\n\n" +
-            "• 点【是(Y)】：先一键安全关闭以上软件，再关闭 Clash（最安全）\n" +
-            "• 点【否(N)】：仅暂停熔断监控（由您稍后手动关闭）\n" +
-            "• 点【取消】：保持当前监控不变",
-            "准备关代理 — 发现运行中的 AI 软件",
-            MessageBoxButtons.YesNoCancel,
-            MessageBoxIcon.Warning);
-
-        if (res == DialogResult.Yes)
-        {
-            int closed = ProxyStateDetector.CloseActiveProtectedApps(_config.Targets);
-            _monitor.ResetDeviationCount();
-            var stillRunning = ProxyStateDetector.FindRunningActiveProtectedApps(_config.Targets);
-            if (stillRunning.Count == 0)
-            {
-                AppendLog($"收工清理完成：已关闭 {closed} 个受保护进程，现在可安全关闭 Clash。", Color.LightGreen);
-                MessageBox.Show($"已关闭全部受保护软件（共 {closed} 个进程）。\n\n现在可以放心关闭 Clash 代理了！", "可以安全关代理", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-            else
-            {
-                var remain = string.Join(", ", stillRunning);
-                _monitor.Stop();
-                UpdateAllVisualStates();
-                MessageBox.Show($"以下进程未能自动关闭：{remain}\n\n已为您暂停监控，请手动关闭后再关 Clash。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
-        else if (res == DialogResult.No)
-        {
-            _monitor.Stop();
-            AppendLog("已暂停监控，请关闭 AI 软件后再关 Clash。", Color.Silver);
-            UpdateAllVisualStates();
-        }
+        };
     }
 
     private void UpdateAllVisualStates()
@@ -1727,15 +1409,6 @@ public sealed class MainForm : Form
                     : w.GeoLabel.Split('·')[0].Trim();
                 allIps.Add((w.Ip, shortGeo));
             }
-            if (!string.IsNullOrWhiteSpace(_config.BaselineIp) &&
-                !allIps.Any(x => string.Equals(x.Ip, _config.BaselineIp, StringComparison.OrdinalIgnoreCase)))
-            {
-                var shortGeo = string.IsNullOrWhiteSpace(_config.BaselineGeoLabel)
-                    ? "基准"
-                    : _config.BaselineGeoLabel.Split('·')[0].Trim();
-                allIps.Insert(0, (_config.BaselineIp, shortGeo));
-            }
-
             _lblBaselineHeader.Text = $"安全白名单模式（共 {allIps.Count} 个 IP）";
             _lblBaselineIp.Visible = false;
             _lblBaselineGeo.Visible = false;
@@ -1747,7 +1420,7 @@ public sealed class MainForm : Form
             }
             else
             {
-                var cur = _monitor.LastDetectedIp;
+                var cur = _monitor.Current?.IpAddress;
                 var lines = allIps.Select(x =>
                 {
                     bool isCur = !string.IsNullOrWhiteSpace(cur) && string.Equals(cur, x.Ip, StringComparison.OrdinalIgnoreCase);
@@ -1776,80 +1449,14 @@ public sealed class MainForm : Form
             ? _palette.Danger
             : _monitor.ConsecutiveDeviations > 0 ? _palette.Warning : _palette.Success;
 
-        _btnRestore.Enabled = _isTripped;
-        _trayMenuRestore.Enabled = _isTripped;
-        _btnToggleMonitor.Text = _monitor.IsRunning ? "暂停监控" : "恢复监控";
-        _trayMenuToggle.Text = _monitor.IsRunning ? "暂停监控" : "恢复监控";
-
-        if (_monitor.IsInGracePeriod)
-        {
-            int rem = _monitor.GraceRemainingSeconds;
-            _btnGraceSwitch.Text = $"结束宽限 ({rem}s)";
-            _trayMenuGrace.Text = $"提前结束宽限 ({rem}s)";
-        }
-        else
-        {
-            _btnGraceSwitch.Text = $"换节点宽限 ({_config.SwitchNodeGraceSeconds}s)";
-            _trayMenuGrace.Text = $"换节点宽限 ({_config.SwitchNodeGraceSeconds}秒)";
-        }
-
-        if (_isTripped)
-        {
-            SetStatusBadges("已熔断 · 需手动恢复", _palette.Danger, _palette.DangerSoft, _palette.Danger);
-            _lblDashSubtitle.Text = string.IsNullOrWhiteSpace(_config.LastTripReason)
-                ? $"已写入 {_activeFilterCount} 条持久化 WFP 拦截规则，确认节点稳定后请手动恢复"
-                : $"触发原因: {_config.LastTripReason}";
-            UpdateTrayIcon(Color.FromArgb(220, 38, 38));
-            _trayIcon.Text = "IPGuardBreaker - 已熔断（需手动恢复）";
-        }
-        else if (_monitor.IsInGracePeriod)
-        {
-            int rem = _monitor.GraceRemainingSeconds;
-            SetStatusBadges($"换节点宽限 ({rem}s)", _palette.Purple, _palette.PurpleSoft, _palette.Purple);
-            _lblDashSubtitle.Text = "宽限期间暂停熔断，结束后自动锁定新节点 IP";
-            UpdateTrayIcon(Color.FromArgb(124, 58, 237));
-            _trayIcon.Text = $"IPGuardBreaker - 换节点宽限 ({rem}s)";
-        }
-        else if (!_monitor.IsRunning)
-        {
-            SetStatusBadges("监控已暂停", _palette.TextMuted, _palette.SubtleBg, _palette.TextSecondary);
-            _lblDashSubtitle.Text = "当前未检测 IP 变化；用 AI 开启代理后请点【恢复监控】";
-            UpdateTrayIcon(Color.FromArgb(100, 116, 139));
-            _trayIcon.Text = "IPGuardBreaker - 已暂停";
-        }
-        else if (_monitor.IsStandingBy)
-        {
-            SetStatusBadges("静默待机中", _palette.Accent, _palette.AccentSoft, _palette.Accent);
-            _lblDashSubtitle.Text = "未开代理且无受保护 AI 运行（零网络探测）；开启代理后自动监控";
-            UpdateTrayIcon(Color.FromArgb(59, 130, 246));
-            _trayIcon.Text = "IPGuardBreaker - 静默待机（等待开代理）";
-        }
-        else if (_monitor.ConsecutiveDeviations > 0)
-        {
-            SetStatusBadges($"IP 偏离 ({_monitor.ConsecutiveDeviations}/{tripAt})", _palette.Warning, _palette.WarningSoft, _palette.Warning);
-            _lblDashSubtitle.Text = $"当前出口 {_monitor.LastDetectedIp ?? "--"} 不在安全基准内，连续超过 {_config.MaxAllowedDeviations} 次将自动熔断";
-            UpdateTrayIcon(Color.FromArgb(245, 158, 11));
-            _trayIcon.Text = $"IPGuardBreaker - IP偏离 {_monitor.ConsecutiveDeviations}/{tripAt}";
-        }
-        else
-        {
-            var modeLabel = _config.UseWhitelistMode ? $"白名单 ({_config.Whitelist.Count} IP)" : "单基准严锁";
-            SetStatusBadges("监控运行中", _palette.Success, _palette.SuccessSoft, _palette.Success);
-            _lblDashSubtitle.Text = $"当前策略：{modeLabel}  ·  连续偏离超过 {_config.MaxAllowedDeviations} 次熔断" +
-                                    (_config.InstantTripOnBlockedRegion ? "  ·  禁区瞬断" : "") +
-                                    (_config.InstantTripOnBareProtectedApp ? "  ·  裸连瞬断" : "");
-            UpdateTrayIcon(Color.FromArgb(22, 163, 74));
-            var cc = _monitor.LastDetectedGeo?.CountryCode;
-            var ipSummary = _monitor.LastDetectedIp ?? "检测中";
-            var trayText = string.IsNullOrWhiteSpace(cc) ? $"IPGuardBreaker - {ipSummary}" : $"IPGuardBreaker - {ipSummary} ({cc})";
-            _trayIcon.Text = trayText.Length > 63 ? trayText[..63] : trayText;
-        }
+        RenderHealth();
     }
 
     private void SetStatusBadges(string text, Color dot, Color bg, Color fg)
     {
         foreach (var b in new[] { _sidebarStatusBadge, _dashStatusBadge })
         {
+            if (b.Text == text && b.DotColor == dot && b.PillBg == bg && b.PillText == fg) continue;
             b.Text = text;
             b.DotColor = dot;
             b.PillBg = bg;
@@ -1859,34 +1466,6 @@ public sealed class MainForm : Form
     }
 
     #region Targets / Whitelist / History
-
-    private void RefreshTargetList()
-    {
-        _suppressListCheckEvent = true;
-        _lvTargets.BeginUpdate();
-        _lvTargets.Items.Clear();
-
-        foreach (var target in _config.Targets)
-        {
-            var matched = WfpFirewallEngine.ResolveTargetExecutables([new ProtectedTarget
-            {
-                Name = target.Name,
-                Path = target.Path,
-                IsDirectory = target.IsDirectory,
-                Enabled = true
-            }]);
-
-            var item = new ListViewItem(target.Name) { Checked = target.Enabled, Tag = target };
-            item.SubItems.Add(target.IsDirectory ? "目录" : "文件");
-            item.SubItems.Add($"{matched.Count} 个");
-            item.SubItems.Add(target.Path);
-            if (matched.Count == 0) item.ForeColor = _palette.TextMuted;
-            _lvTargets.Items.Add(item);
-        }
-
-        _lvTargets.EndUpdate();
-        _suppressListCheckEvent = false;
-    }
 
     private void RefreshWhitelistView()
     {
@@ -1911,8 +1490,8 @@ public sealed class MainForm : Form
 
         var today = DateTime.Today;
         int todayJumps = entries.Count(e => e.Timestamp >= today && e.EventType == "IP跳变");
-        int totalTrips = entries.Count(e => e.EventType.Contains("熔断") || e.EventType.Contains("瞬断"));
-        _lblHistoryStats.Text = $"今日跳变: {todayJumps} 次   ·   历史熔断/瞬断: {totalTrips} 次   ·   共 {entries.Count} 条记录";
+        var stats = IpHistoryStore.CountOperations(entries);
+        _lblHistoryStats.Text = $"今日跳变 {todayJumps}  ·  熔断成功 {stats.Trips}  ·  部分 {stats.Partial}  ·  失败 {stats.Failures}  ·  共 {entries.Count} 条";
 
         foreach (var e in entries.Take(300))
         {
@@ -1935,76 +1514,13 @@ public sealed class MainForm : Form
         _lvHistory.EndUpdate();
     }
 
-    private void AddCurrentIpToWhitelist()
-    {
-        if (string.IsNullOrWhiteSpace(_monitor.LastDetectedIp))
-        {
-            MessageBox.Show("当前尚未检测到有效出口 IP。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var ip = _monitor.LastDetectedIp;
-        var geo = _monitor.LastDetectedGeo?.DisplayLabel ?? "";
-        var cc = _monitor.LastDetectedGeo?.CountryCode ?? "";
-
-        if (!string.IsNullOrWhiteSpace(cc) && _config.GetBlockedCountrySet().Contains(cc))
-        {
-            if (MessageBox.Show($"当前 IP ({ip} [{geo}]) 属于高危禁区 ({cc})，确定仍要加入白名单吗？", "高危地区警告", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
-                return;
-        }
-
-        if (_config.Whitelist.Any(w => string.Equals(w.Ip, ip, StringComparison.OrdinalIgnoreCase)))
-        {
-            MessageBox.Show($"IP {ip} 已在安全白名单中。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var note = PromptText("添加白名单备注", $"为 {ip} [{geo}] 输入备注（例如：日本主力节点）：", geo);
-        if (note == null) return;
-
-        _config.Whitelist.Add(new WhitelistIpEntry { Ip = ip, GeoLabel = geo, Note = note, AddedAt = DateTime.Now });
-        _config.Save();
-        RefreshWhitelistView();
-        UpdateAllVisualStates();
-        AppendLog($"已将 {ip} [{geo}] 加入安全 IP 白名单。", Color.LightGreen);
-    }
-
-    private void AddManualIpToWhitelist()
-    {
-        var ipText = PromptText("手动添加安全 IP", "请输入要放行的 IPv4/IPv6 地址：", "");
-        if (string.IsNullOrWhiteSpace(ipText)) return;
-        ipText = ipText.Trim();
-
-        if (!IPAddress.TryParse(ipText, out var parsed))
-        {
-            MessageBox.Show("输入的 IP 地址格式不正确。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            return;
-        }
-
-        var ip = parsed.ToString();
-        if (_config.Whitelist.Any(w => string.Equals(w.Ip, ip, StringComparison.OrdinalIgnoreCase)))
-        {
-            MessageBox.Show($"IP {ip} 已在白名单中。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-
-        var note = PromptText("白名单备注", $"为 {ip} 输入备注（可选）：", "手动添加");
-        if (note == null) return;
-
-        var cachedGeo = _monitor.GeoLookup.GetCached(ip)?.DisplayLabel ?? "";
-        _config.Whitelist.Add(new WhitelistIpEntry { Ip = ip, GeoLabel = cachedGeo, Note = note, AddedAt = DateTime.Now });
-        _config.Save();
-        RefreshWhitelistView();
-        UpdateAllVisualStates();
-        AppendLog($"已手动将 {ip} 加入安全 IP 白名单。", Color.LightGreen);
-    }
-
     private void RemoveSelectedWhitelist()
     {
         if (_lvWhitelist.SelectedItems.Count == 0) return;
+        _config.TrustListInitialized = true;
         foreach (ListViewItem item in _lvWhitelist.SelectedItems)
             if (item.Tag is WhitelistIpEntry entry) _config.Whitelist.Remove(entry);
-        _config.Save();
+        SaveConfig();
         RefreshWhitelistView();
         UpdateAllVisualStates();
     }
@@ -2016,19 +1532,24 @@ public sealed class MainForm : Form
 
         var entries = IpHistoryStore.Load();
         var sb = new StringBuilder();
-        sb.AppendLine("时间,事件,原IP,当前IP,归属地,代理通道,详情");
+        sb.AppendLine("时间,事件,原IP,当前IP,归属地,代理通道,详情,操作编号,执行结果");
         foreach (var e in entries)
-            sb.AppendLine($"\"{e.Timestamp:yyyy-MM-dd HH:mm:ss}\",\"{CsvEsc(e.EventType)}\",\"{CsvEsc(e.PreviousIp)}\",\"{CsvEsc(e.CurrentIp)}\",\"{CsvEsc(e.GeoLabel)}\",\"{CsvEsc(e.ProxyChannel)}\",\"{CsvEsc(e.Detail)}\"");
+            sb.AppendLine($"\"{e.Timestamp:yyyy-MM-dd HH:mm:ss}\",\"{CsvEsc(e.EventType)}\",\"{CsvEsc(e.PreviousIp)}\",\"{CsvEsc(e.CurrentIp)}\",\"{CsvEsc(e.GeoLabel)}\",\"{CsvEsc(e.ProxyChannel)}\",\"{CsvEsc(e.Detail)}\",\"{(e.OperationId == Guid.Empty ? "" : e.OperationId.ToString("N"))}\",\"{CsvEsc(e.Outcome ?? "")}\"");
         File.WriteAllText(dlg.FileName, sb.ToString(), new UTF8Encoding(true));
         MessageBox.Show($"已导出 {entries.Count} 条记录到：\n{dlg.FileName}", "导出成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
-    private static string CsvEsc(string s) => (s ?? "").Replace("\"", "\"\"");
+    private static string CsvEsc(string? s)
+    {
+        string text = (s ?? "").Replace("\"", "\"\"");
+        if (text.TrimStart().FirstOrDefault() is '=' or '+' or '-' or '@') text = "'" + text;
+        return text;
+    }
 
     private string? PromptText(string title, string label, string defaultValue)
     {
         using var f = new Form { Text = title, Size = new Size(440, 170), StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false };
-        var lbl = new Label { Text = label, Location = new Point(14, 14), AutoSize = true };
+        var lbl = new Label { Text = label, Location = new Point(14, 14), AutoEllipsis = true, Width = 400, Height = 24 };
         var txt = new TextBox { Text = defaultValue, Location = new Point(14, 42), Width = 394 };
         var ok = new Button { Text = "确定", DialogResult = DialogResult.OK, Location = new Point(236, 84), Width = 80, Height = 30 };
         var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Location = new Point(326, 84), Width = 80, Height = 30 };
@@ -2045,10 +1566,10 @@ public sealed class MainForm : Form
         if (_config.Targets.Any(t => string.Equals(t.Path, dlg.FileName, StringComparison.OrdinalIgnoreCase))) return;
 
         _config.Targets.Add(new ProtectedTarget { Name = Path.GetFileNameWithoutExtension(dlg.FileName), Path = dlg.FileName, IsDirectory = false, Enabled = true });
-        _config.Save();
+        SaveConfig();
         RefreshTargetList();
         AppendLog($"已添加保护程序: {dlg.FileName}", Color.LightSkyBlue);
-        OfferReapplyIfTripped();
+        OfferReapplyIfTripped([_config.Targets[^1]]);
     }
 
     private void AddDirectoryTarget()
@@ -2058,10 +1579,10 @@ public sealed class MainForm : Form
         if (_config.Targets.Any(t => string.Equals(t.Path, dlg.SelectedPath, StringComparison.OrdinalIgnoreCase))) return;
 
         _config.Targets.Add(new ProtectedTarget { Name = $"{Path.GetFileName(dlg.SelectedPath)} (目录全套)", Path = dlg.SelectedPath, IsDirectory = true, Enabled = true });
-        _config.Save();
+        SaveConfig();
         RefreshTargetList();
         AppendLog($"已添加保护目录: {dlg.SelectedPath}", Color.LightSkyBlue);
-        OfferReapplyIfTripped();
+        OfferReapplyIfTripped([_config.Targets[^1]]);
     }
 
     private void ShowQuickAddDialog()
@@ -2112,85 +1633,24 @@ public sealed class MainForm : Form
         }
         if (added > 0)
         {
-            _config.Save();
+            SaveConfig();
             RefreshTargetList();
             AppendLog($"通过一键扫描新增 {added} 项保护目标。", Color.LightSkyBlue);
-            OfferReapplyIfTripped();
+            OfferReapplyIfTripped(_config.Targets.TakeLast(added).ToList());
         }
     }
 
     private void RemoveSelectedTargets()
     {
         if (_lvTargets.SelectedItems.Count == 0) return;
+        ScheduleScan();
         foreach (ListViewItem item in _lvTargets.SelectedItems)
             if (item.Tag is ProtectedTarget t) _config.Targets.Remove(t);
-        _config.Save();
+        SaveConfig();
         RefreshTargetList();
     }
 
-    private void OfferReapplyIfTripped()
-    {
-        if (!_isTripped) return;
-        if (MessageBox.Show("当前正处于熔断状态，是否立即将新添加的软件也加入断网拦截？", "同步熔断规则", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
-            TriggerCircuitBreaker(_config.LastTripReason ?? "熔断期间更新保护名单", isManual: true);
-    }
-
     #endregion
-
-    private void SyncAutoStartCheckbox()
-    {
-        _suppressAutoStartEvent = true;
-        try { _chkAutoStart.Checked = AutoStartManager.IsEnabled(); }
-        catch { _chkAutoStart.Checked = false; }
-        finally { _suppressAutoStartEvent = false; }
-    }
-
-    private void HandleAutoStartToggle()
-    {
-        if (_suppressAutoStartEvent) return;
-        try
-        {
-            if (_chkAutoStart.Checked)
-            {
-                var exePath = Environment.ProcessPath;
-                if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
-                    throw new InvalidOperationException("无法定位当前可执行文件路径");
-                AutoStartManager.Enable(exePath);
-                AppendLog("已注册 Windows 任务计划（最高权限）：以后开机自动免 UAC 静默驻留托盘。", Color.LightGreen);
-                AppConfig.AppendAuditLog("开启开机免 UAC 静默自启");
-            }
-            else
-            {
-                AutoStartManager.Disable();
-                AppendLog("已取消开机静默自启任务计划。", Color.Silver);
-                AppConfig.AppendAuditLog("取消开机免 UAC 静默自启");
-            }
-        }
-        catch (Exception ex)
-        {
-            AppendLog($"设置开机自启失败: {ex.Message}", Color.OrangeRed);
-            MessageBox.Show($"设置开机自启失败：\n{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            SyncAutoStartCheckbox();
-        }
-    }
-
-    private void ShowTopmostTripAlert(string reason, int exeCount, int filterCount, int killedSockets)
-    {
-        try
-        {
-            if (_activeAlertForm != null && !_activeAlertForm.IsDisposed)
-            {
-                _activeAlertForm.Close();
-                _activeAlertForm.Dispose();
-            }
-            _activeAlertForm = new TripAlertForm(reason, exeCount, filterCount, killedSockets, ShowMainWindow);
-            _activeAlertForm.Show();
-        }
-        catch
-        {
-            ShowMainWindow();
-        }
-    }
 
     private void AppendLog(string message, Color color)
     {
@@ -2212,6 +1672,8 @@ public sealed class MainForm : Form
 
     private void UpdateTrayIcon(Color badgeColor)
     {
+        if (_currentTrayIcon != null && badgeColor == _trayColor) return;
+        _trayColor = badgeColor;
         using var bmp = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bmp))
         {
@@ -2246,7 +1708,7 @@ public sealed class MainForm : Form
         if (_isTripped)
         {
             var res = MessageBox.Show(
-                "当前处于【已熔断】状态！\n\n退出本程序后，底层 WFP 断网规则仍会继续持久生效，下次重新打开本程序点【手动恢复网络】才能解除。\n\n确定退出程序吗？",
+                "当前处于【已熔断】状态！\n\n退出后不会清理现有规则。新增程序将不再巡检，下次打开可手动恢复。\n\n确定退出程序吗？",
                 "退出确认",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
@@ -2266,9 +1728,19 @@ public sealed class MainForm : Form
             return;
         }
 
-        _uiTickTimer.Stop();
-        _antiUpdateTimer.Stop();
-        _monitor.Dispose();
+        if (!_allowRealExit && _isTripped && e.CloseReason == CloseReason.UserClosing &&
+            MessageBox.Show("退出后已有规则仍会保留。确定退出吗？", "退出确认", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+        {
+            e.Cancel = true;
+            return;
+        }
+        if (!_closed && e.CloseReason != CloseReason.WindowsShutDown)
+        {
+            e.Cancel = true;
+            if (!_closing) BeginShutdown();
+            return;
+        }
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         _currentTrayIcon?.Dispose();
@@ -2280,4 +1752,7 @@ public sealed class MainForm : Form
 
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string? pszSubAppName, string? pszSubIdList);
 }

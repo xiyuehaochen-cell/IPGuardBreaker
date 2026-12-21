@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace IPGuardBreaker.Models;
 
-public sealed class ProtectedTarget
+public sealed record ProtectedTarget
 {
     public string Name { get; set; } = string.Empty;
     public string Path { get; set; } = string.Empty;
@@ -21,6 +21,8 @@ public sealed class WhitelistIpEntry
 public sealed class IpHistoryEntry
 {
     public DateTime Timestamp { get; set; } = DateTime.Now;
+    public Guid OperationId { get; set; }
+    public string? Outcome { get; set; }
     public string EventType { get; set; } = string.Empty; // 锁定基准 / IP跳变 / 禁区拦截 / 裸连瞬断 / 熔断 / 恢复 / 换节点
     public string PreviousIp { get; set; } = string.Empty;
     public string CurrentIp { get; set; } = string.Empty;
@@ -31,6 +33,9 @@ public sealed class IpHistoryEntry
 
 public sealed class AppConfig
 {
+    public int SchemaVersion { get; set; }
+    public List<ProtectedTarget>? TripScope { get; set; }
+    public bool TrustListInitialized { get; set; }
     public string? BaselineIp { get; set; }
     public string? BaselineGeoLabel { get; set; }
     public DateTime? BaselineLockedAt { get; set; }
@@ -68,7 +73,8 @@ public sealed class AppConfig
     public List<ProtectedTarget> Targets { get; set; } = new();
     public List<WhitelistIpEntry> Whitelist { get; set; } = new();
 
-    public static string ConfigDirectory =>
+    internal static string? TestDirectory { get; set; }
+    public static string ConfigDirectory => TestDirectory ??
         System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "IPGuardBreaker");
 
     public static string ConfigFilePath => System.IO.Path.Combine(ConfigDirectory, "config.json");
@@ -90,52 +96,68 @@ public sealed class AppConfig
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
-    public bool IsIpAllowed(string ip)
-    {
-        if (UseWhitelistMode)
-        {
-            if (Whitelist.Any(w => string.Equals(w.Ip, ip, StringComparison.OrdinalIgnoreCase)))
-                return true;
-            if (!string.IsNullOrWhiteSpace(BaselineIp) &&
-                string.Equals(BaselineIp, ip, StringComparison.OrdinalIgnoreCase))
-                return true;
-            return false;
-        }
+    public bool IsIpAllowed(string ip) => UseWhitelistMode
+        ? Whitelist.Any(w => string.Equals(w.Ip, ip, StringComparison.OrdinalIgnoreCase))
+        : !string.IsNullOrEmpty(BaselineIp) && string.Equals(BaselineIp, ip, StringComparison.OrdinalIgnoreCase);
 
-        return !string.IsNullOrWhiteSpace(BaselineIp) &&
-               string.Equals(BaselineIp, ip, StringComparison.OrdinalIgnoreCase);
+    public bool IsForbidden(string? country) => InstantTripOnBlockedRegion &&
+        !string.IsNullOrWhiteSpace(country) && GetBlockedCountrySet().Contains(country);
+
+    // Mutations and persistence are owned by the UI synchronization context.
+    public void SetBaseline(string ip, string? label, string note, DateTime at)
+    {
+        BaselineIp = ip;
+        BaselineGeoLabel = label;
+        BaselineLockedAt = at;
+        if (UseWhitelistMode && !IsIpAllowed(ip))
+            Whitelist.Add(new WhitelistIpEntry { Ip = ip, GeoLabel = label ?? "", Note = note, AddedAt = at });
+        TrustListInitialized |= UseWhitelistMode;
     }
 
-    public static AppConfig LoadOrCreateDefault()
+    public static AppConfig LoadOrCreateDefault(Func<string, bool>? confirmRecovery = null)
     {
         Directory.CreateDirectory(ConfigDirectory);
-        if (File.Exists(ConfigFilePath))
+        string path = ConfigFilePath;
+        AppConfig cfg;
+        try { cfg = ReadValidated(path); }
+        catch (FileNotFoundException) when (!File.Exists(path + ".bak")) { return CreateDefault(); }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or InvalidDataException)
         {
-            try
-            {
-                var json = File.ReadAllText(ConfigFilePath);
-                var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
-                if (cfg != null)
-                {
-                    cfg.Targets ??= new List<ProtectedTarget>();
-                    cfg.Whitelist ??= new List<WhitelistIpEntry>();
-                    cfg.MaxAllowedDeviations = Math.Clamp(cfg.MaxAllowedDeviations, 0, 20);
-                    cfg.CheckIntervalSeconds = Math.Clamp(cfg.CheckIntervalSeconds, 2, 300);
-                    cfg.SwitchNodeGraceSeconds = Math.Clamp(cfg.SwitchNodeGraceSeconds, 10, 300);
-                    if (string.IsNullOrWhiteSpace(cfg.BlockedCountryCodes))
-                        cfg.BlockedCountryCodes = "CN,HK,MO,RU,IR,KP,BY,CU,SY";
-                    return cfg;
-                }
-            }
-            catch
-            {
-                // Fall back to default config if corrupted
-            }
+            AppConfig? backup = null;
+            try { backup = ReadValidated(path + ".bak"); } catch { }
+            string action = backup == null ? "使用默认配置" : "从上一次有效备份恢复";
+            string message = $"配置无法读取。{ex.Message}\n\n是否{action}？原文件将另存为 .broken 副本。取消将退出，不会覆盖文件。";
+            if (confirmRecovery == null || !confirmRecovery(message))
+                throw new OperationCanceledException("已取消配置恢复。", ex);
+            if (File.Exists(path)) File.Move(path, path + "." + Guid.NewGuid().ToString("N") + ".broken");
+            cfg = backup ?? CreateDefault();
+            cfg.Save();
         }
+        if (cfg.SchemaVersion < 2)
+        {
+            var prev = path + ".pre-2.3";
+            if (!File.Exists(prev)) File.Copy(path, prev, false);
+            cfg.TrustListInitialized = cfg.UseWhitelistMode || cfg.Whitelist.Count != 0;
+            cfg.Save();
+        }
+        return cfg;
+    }
 
-        var defaultCfg = CreateDefault();
-        defaultCfg.Save();
-        return defaultCfg;
+    private static AppConfig ReadValidated(string path)
+    {
+        var cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(path), JsonOptions)
+            ?? throw new InvalidDataException("配置为空");
+        if (cfg.SchemaVersion > 2) throw new NotSupportedException("配置来自更新版本，请使用对应版本的程序。");
+        if (cfg.Targets == null || cfg.Whitelist == null ||
+            cfg.Targets.Concat(cfg.TripScope ?? []).Any(t => t == null || string.IsNullOrWhiteSpace(t.Path)) ||
+            cfg.Whitelist.Any(w => w == null || !System.Net.IPAddress.TryParse(w.Ip, out _)) ||
+            (!string.IsNullOrWhiteSpace(cfg.BaselineIp) && !System.Net.IPAddress.TryParse(cfg.BaselineIp, out _)))
+            throw new InvalidDataException("目标或 IP 列表格式不正确");
+        cfg.MaxAllowedDeviations = Math.Clamp(cfg.MaxAllowedDeviations, 0, 20);
+        cfg.CheckIntervalSeconds = Math.Clamp(cfg.CheckIntervalSeconds, 2, 300);
+        cfg.SwitchNodeGraceSeconds = Math.Clamp(cfg.SwitchNodeGraceSeconds, 10, 300);
+        cfg.BlockedCountryCodes ??= "";
+        return cfg;
     }
 
     public static AppConfig CreateDefault()
@@ -177,11 +199,14 @@ public sealed class AppConfig
         };
     }
 
+    private static readonly object WriterLock = new();
     public void Save()
     {
-        Directory.CreateDirectory(ConfigDirectory);
-        var json = JsonSerializer.Serialize(this, JsonOptions);
-        File.WriteAllText(ConfigFilePath, json);
+        lock (WriterLock)
+        {
+            SchemaVersion = 2;
+            AtomicFile.Write(ConfigFilePath, JsonSerializer.Serialize(this, JsonOptions), true);
+        }
     }
 
     public static void AppendAuditLog(string line)
@@ -189,6 +214,8 @@ public sealed class AppConfig
         try
         {
             Directory.CreateDirectory(ConfigDirectory);
+            if (File.Exists(EventLogPath) && new FileInfo(EventLogPath).Length > 2_000_000)
+                File.Move(EventLogPath, EventLogPath + ".1", true);
             File.AppendAllText(EventLogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {line}{Environment.NewLine}");
         }
         catch
@@ -200,6 +227,15 @@ public sealed class AppConfig
 
 public static class IpHistoryStore
 {
+    public static (int Trips, int Failures, int Partial) CountOperations(IEnumerable<IpHistoryEntry> history)
+    {
+        var final = history.Where(e => e.Outcome != null && e.OperationId != Guid.Empty)
+            .DistinctBy(e => e.OperationId).ToList();
+        int legacy = history.Count(e => e.Outcome == null && e.EventType is "手动熔断" or "自动熔断");
+        return (legacy + final.Count(e => e.Outcome == "full"),
+            final.Count(e => e.Outcome == "failed"), final.Count(e => e.Outcome == "partial"));
+    }
+
     private const int MaxEntries = 1000;
     private static readonly object SyncLock = new();
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
@@ -237,7 +273,7 @@ public static class IpHistoryStore
                     list.RemoveRange(MaxEntries, list.Count - MaxEntries);
                 }
                 Directory.CreateDirectory(AppConfig.ConfigDirectory);
-                File.WriteAllText(AppConfig.HistoryFilePath, JsonSerializer.Serialize(list, JsonOptions));
+                AtomicFile.Write(AppConfig.HistoryFilePath, JsonSerializer.Serialize(list, JsonOptions));
             }
             catch
             {
@@ -253,7 +289,7 @@ public static class IpHistoryStore
             try
             {
                 Directory.CreateDirectory(AppConfig.ConfigDirectory);
-                File.WriteAllText(AppConfig.HistoryFilePath, "[]");
+                AtomicFile.Write(AppConfig.HistoryFilePath, "[]");
             }
             catch
             {

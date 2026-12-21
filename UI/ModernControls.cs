@@ -407,3 +407,182 @@ public sealed class StatusBadge : Control
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 }
+
+/// <summary>
+/// Owner-drawn double-buffered ListView with true dark/light column headers, rows, checkboxes, and native dark scrollbars.
+/// Eliminates the bright white Win32 column header strip in Dark Mode.
+/// </summary>
+public sealed class ThemedListView : ListView
+{
+    private ThemePalette _palette = ThemePalette.Light;
+
+    public ThemedListView()
+    {
+        Dock = DockStyle.Fill;
+        DoubleBuffered = true;
+        OwnerDraw = true;
+        View = View.Details;
+        FullRowSelect = true;
+        GridLines = false;
+        BorderStyle = BorderStyle.None;
+        HeaderStyle = ColumnHeaderStyle.Nonclickable;
+    }
+
+    public void ApplyPalette(ThemePalette p)
+    {
+        _palette = p;
+        BackColor = p.CardBg;
+        ForeColor = p.TextPrimary;
+        ApplyNativeTheme();
+        Invalidate(true);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyNativeTheme();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        FitLastColumn();
+    }
+
+    public void FitLastColumn()
+    {
+        if (Columns.Count == 0 || ClientSize.Width <= 40) return;
+        int used = 0;
+        for (int i = 0; i < Columns.Count - 1; i++)
+            used += Columns[i].Width;
+        int remain = ClientSize.Width - used - 2;
+        if (remain > 80)
+            Columns[^1].Width = remain;
+    }
+
+    private void ApplyNativeTheme()
+    {
+        if (!IsHandleCreated) return;
+        _ = SetWindowTheme(Handle, _palette.IsDark ? "DarkMode_Explorer" : "Explorer", null);
+        IntPtr hdr = SendMessage(Handle, 0x101F /* LVM_GETHEADER */, IntPtr.Zero, IntPtr.Zero);
+        if (hdr != IntPtr.Zero)
+            _ = SetWindowTheme(hdr, _palette.IsDark ? "DarkMode_ItemsView" : "ItemsView", null);
+    }
+
+    protected override void OnDrawColumnHeader(DrawListViewColumnHeaderEventArgs e)
+    {
+        var g = e.Graphics;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        using var bg = new SolidBrush(_palette.SubtleBg);
+        g.FillRectangle(bg, e.Bounds);
+
+        using var border = new Pen(_palette.CardBorder, 1f);
+        g.DrawLine(border, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+        if (e.ColumnIndex > 0)
+            g.DrawLine(border, e.Bounds.Left, e.Bounds.Top + 5, e.Bounds.Left, e.Bounds.Bottom - 6);
+
+        var textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(1, e.Bounds.Width - 14), e.Bounds.Height);
+        using var headerFont = new Font(Font.FontFamily, 8.6f, FontStyle.Bold);
+        TextRenderer.DrawText(
+            g,
+            e.Header?.Text ?? "",
+            headerFont,
+            textRect,
+            _palette.TextMuted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
+
+    protected override void OnDrawItem(DrawListViewItemEventArgs e)
+    {
+        // Sub-items draw full row backgrounds cleanly
+    }
+
+    protected override void OnDrawSubItem(DrawListViewSubItemEventArgs e)
+    {
+        if (e.Item == null || e.SubItem == null) return;
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        bool selected = e.Item.Selected;
+        Color rowBg = selected
+            ? _palette.ActiveNavBg
+            : (e.ItemIndex % 2 == 1
+                ? GraphicsEx.BlendOpaque(_palette.SubtleBg, _palette.CardBg, 0.45f)
+                : _palette.CardBg);
+
+        using (var bg = new SolidBrush(rowBg))
+            g.FillRectangle(bg, e.Bounds);
+
+        using (var line = new Pen(GraphicsEx.BlendOpaque(_palette.CardBorder, _palette.CardBg, 0.55f), 1f))
+            g.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+
+        int textOffsetX = 8;
+        if (CheckBoxes && e.ColumnIndex == 0)
+        {
+            int boxSize = 15;
+            int bx = e.Bounds.X + 8;
+            int by = e.Bounds.Y + (e.Bounds.Height - boxSize) / 2;
+            var boxRect = new Rectangle(bx, by, boxSize, boxSize);
+            using var boxPath = GraphicsEx.CreateRoundedRect(boxRect, 3);
+
+            if (e.Item.Checked)
+            {
+                using var fill = new SolidBrush(_palette.Accent);
+                g.FillPath(fill, boxPath);
+                using var checkPen = new Pen(Color.White, 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawLines(checkPen, [
+                    new Point(bx + 3, by + 8),
+                    new Point(bx + 6, by + 11),
+                    new Point(bx + 12, by + 4)
+                ]);
+            }
+            else
+            {
+                using var fill = new SolidBrush(_palette.InputBg);
+                using var pen = new Pen(_palette.TextMuted, 1.3f);
+                g.FillPath(fill, boxPath);
+                g.DrawPath(pen, boxPath);
+            }
+            textOffsetX = 30;
+        }
+
+        Color fg = selected
+            ? (_palette.IsDark ? Color.White : _palette.Accent)
+            : (e.Item.ForeColor != Color.Empty && e.Item.ForeColor != SystemColors.WindowText ? e.Item.ForeColor : _palette.TextPrimary);
+
+        var textRect = new Rectangle(e.Bounds.X + textOffsetX, e.Bounds.Y, Math.Max(1, e.Bounds.Width - textOffsetX - 6), e.Bounds.Height);
+        TextRenderer.DrawText(
+            g,
+            e.SubItem.Text,
+            Font,
+            textRect,
+            fg,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+    }
+
+    [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hwnd, string? pszSubAppName, string? pszSubIdList);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+}
+
+public sealed class ThemedMenuColorTable : ProfessionalColorTable
+{
+    private readonly ThemePalette _p;
+    public ThemedMenuColorTable(ThemePalette p) => _p = p;
+
+    public override Color MenuBorder => _p.CardBorder;
+    public override Color MenuItemBorder => _p.ActiveNavBg;
+    public override Color MenuItemSelected => _p.ActiveNavBg;
+    public override Color MenuItemSelectedGradientBegin => _p.ActiveNavBg;
+    public override Color MenuItemSelectedGradientEnd => _p.ActiveNavBg;
+    public override Color ToolStripDropDownBackground => _p.CardBg;
+    public override Color ImageMarginGradientBegin => _p.CardBg;
+    public override Color ImageMarginGradientMiddle => _p.CardBg;
+    public override Color ImageMarginGradientEnd => _p.CardBg;
+    public override Color SeparatorDark => _p.CardBorder;
+    public override Color SeparatorLight => _p.CardBg;
+}
+

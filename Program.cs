@@ -12,85 +12,38 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Any(a => a.Equals("--self-test", StringComparison.OrdinalIgnoreCase)))
-        {
-            return RunSelfTest();
-        }
-
-        using var mutex = new Mutex(true, MutexName, out bool createdNew);
-        if (!createdNew)
-        {
-            MessageBox.Show(
-                "IPGuardBreaker 已在运行中，请查看右下角系统托盘图标。",
-                "IPGuardBreaker",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
-            return 0;
-        }
-
-        if (!IsAdministrator())
-        {
-            MessageBox.Show(
-                "IPGuardBreaker 需要管理员权限才能操作 Windows 底层 WFP 网络过滤规则。\n请右键选择“以管理员身份运行”。",
-                "需要管理员权限",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Error);
-            return 1;
-        }
-
-        bool startMinimized = args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
-
-        ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm(startMinimized));
-        return 0;
-    }
-
-    private static bool IsAdministrator()
-    {
-        using var identity = WindowsIdentity.GetCurrent();
-        var principal = new WindowsPrincipal(identity);
-        return principal.IsInRole(WindowsBuiltInRole.Administrator);
-    }
-
-    private static int RunSelfTest()
-    {
-        var cfg = AppConfig.CreateDefault();
-        var exes = WfpFirewallEngine.ResolveTargetExecutables(cfg.Targets);
-        var sample = exes.FirstOrDefault() ?? Environment.ProcessPath ?? "";
-        var (filterSize, appIdOk) = WfpFirewallEngine.SelfTestStructLayout(sample);
-        var proxyStatus = ProxyStateDetector.DetectProxyStatus();
-        var activeApps = ProxyStateDetector.FindRunningActiveProtectedApps(cfg.Targets);
-
-        using var monitor = new IpMonitorService(() => cfg, () => false);
-        var probe = monitor.CheckNowAsync(evaluateTrip: false).GetAwaiter().GetResult();
-
-        // UI construction smoke test (catches WinForms layout/SplitContainer exceptions at build time!)
-        bool uiOk = false;
-        string uiErr = "";
         try
         {
+            if (args.Contains("--self-test", StringComparer.OrdinalIgnoreCase) ||
+                args.Contains("--network-test", StringComparer.OrdinalIgnoreCase))
+                return Diagnostics.RunAsync(args.Contains("--network-test", StringComparer.OrdinalIgnoreCase)).GetAwaiter().GetResult();
+
+            using var mutex = new Mutex(true, MutexName, out bool createdNew);
+            if (!createdNew)
+            {
+                MessageBox.Show("IPGuardBreaker 已在运行，请查看系统托盘。", "IPGuardBreaker");
+                return 0;
+            }
+            using var identity = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                MessageBox.Show("操作 Windows 网络过滤规则需要管理员权限。", "IPGuardBreaker");
+                return 1;
+            }
             ApplicationConfiguration.Initialize();
-            using var form = new MainForm(startMinimized: true);
-            form.CreateControl();
-            uiOk = true;
+            var cfg = AppConfig.LoadOrCreateDefault(message => MessageBox.Show(message, "恢复配置",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes);
+            using var main = new MainForm(cfg, args.Contains("--minimized", StringComparer.OrdinalIgnoreCase));
+            _ = main.Handle;
+            main.BeginInvoke(main.StartServices);
+            Application.Run(main);
+            return 0;
         }
+        catch (OperationCanceledException) { return 1; }
         catch (Exception ex)
         {
-            uiErr = ex.Message;
+            MessageBox.Show(ex.Message, "IPGuardBreaker 无法完成操作", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 2;
         }
-
-        var report =
-            $"FWPM_FILTER0_SIZE={filterSize} (expected 200){Environment.NewLine}" +
-            $"APP_ID_RESOLVED={appIdOk} (sample={sample}){Environment.NewLine}" +
-            $"RESOLVED_EXES_COUNT={exes.Count}{Environment.NewLine}" +
-            $"PROXY_DETECTOR={proxyStatus.SummaryLabel} (AnyActive={proxyStatus.IsAnyProxyActive}){Environment.NewLine}" +
-            $"ACTIVE_PROTECTED_APPS={string.Join(", ", activeApps)}{Environment.NewLine}" +
-            $"AUTOSTART_ENABLED={AutoStartManager.IsEnabled()}{Environment.NewLine}" +
-            $"UI_SMOKE_OK={uiOk} UI_ERR={uiErr}{Environment.NewLine}" +
-            $"PROBE_OK={probe.Success} IP={probe.IpAddress} GEO={probe.GeoInfo?.DisplayLabel} CC={probe.GeoInfo?.CountryCode} ENDPOINT={probe.EndpointUsed} ERR={probe.ErrorMessage}";
-
-        var reportPath = Path.Combine(Path.GetTempPath(), "ipguard_selftest.txt");
-        File.WriteAllText(reportPath, report);
-        return (filterSize == 200 && appIdOk && exes.Count > 0 && probe.Success && uiOk) ? 0 : 2;
     }
 }

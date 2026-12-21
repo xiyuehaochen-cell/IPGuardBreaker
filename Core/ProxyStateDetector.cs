@@ -51,7 +51,7 @@ public static class ProxyStateDetector
 
     public static LocalProxyStatus DetectProxyStatus()
     {
-        var (proxyUri, proxyLabel) = IpMonitorService.ReadWindowsSystemProxy();
+        var (proxyUri, proxyLabel) = NetworkProbe.ReadWindowsSystemProxy();
         bool sysProxyOn = proxyUri != null;
 
         bool tunOn = false;
@@ -83,10 +83,10 @@ public static class ProxyStateDetector
     /// <summary>
     /// Returns the list of currently running protected app names (excluding passive boot helpers).
     /// </summary>
-    public static List<string> FindRunningActiveProtectedApps(IEnumerable<ProtectedTarget> targets)
+    public static List<string> FindRunningActiveProtectedApps(IEnumerable<string> targets)
     {
         var protectedPaths = new HashSet<string>(
-            WfpFirewallEngine.ResolveTargetExecutables(targets)
+            targets
                 .Where(p => !PassiveHelperExeNames.Contains(Path.GetFileName(p))),
             StringComparer.OrdinalIgnoreCase);
 
@@ -117,74 +117,25 @@ public static class ProxyStateDetector
         return running.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    /// <summary>
-    /// Gracefully requests close on active protected apps, then terminates any stragglers
-    /// so the user can safely turn off Clash without triggering bare-connection trips.
-    /// </summary>
-    public static int CloseActiveProtectedApps(IEnumerable<ProtectedTarget> targets)
+    // Never escalate a close request into a forced exit. The other app owns its save prompt.
+    public static void RequestClose(IEnumerable<string> paths)
     {
-        var protectedPaths = new HashSet<string>(
-            WfpFirewallEngine.ResolveTargetExecutables(targets)
-                .Where(p => !PassiveHelperExeNames.Contains(Path.GetFileName(p))),
-            StringComparer.OrdinalIgnoreCase);
-
-        if (protectedPaths.Count == 0)
-            return 0;
-
-        var matchedProcs = new List<Process>();
+        var protectedPaths = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
         foreach (var proc in Process.GetProcesses())
         {
-            try
+            using (proc)
             {
-                var path = TryGetProcessPath((uint)proc.Id);
-                if (path != null && protectedPaths.Contains(path))
+                try
                 {
-                    matchedProcs.Add(proc);
-                    continue;
+                    var path = TryGetProcessPath((uint)proc.Id);
+                    if (path != null && protectedPaths.Contains(path) &&
+                        !PassiveHelperExeNames.Contains(Path.GetFileName(path)) &&
+                        !proc.HasExited && proc.MainWindowHandle != IntPtr.Zero)
+                        proc.CloseMainWindow();
                 }
-            }
-            catch { }
-            proc.Dispose();
-        }
-
-        // Phase 1: polite CloseMainWindow
-        foreach (var p in matchedProcs)
-        {
-            try
-            {
-                if (!p.HasExited && p.MainWindowHandle != IntPtr.Zero)
-                    p.CloseMainWindow();
-            }
-            catch { }
-        }
-
-        // Wait up to 2.5s for graceful exit
-        var deadline = DateTime.UtcNow.AddMilliseconds(2500);
-        while (DateTime.UtcNow < deadline && matchedProcs.Any(p => { try { return !p.HasExited; } catch { return false; } }))
-        {
-            Thread.Sleep(150);
-        }
-
-        // Phase 2: force close remaining protected processes
-        int closed = 0;
-        foreach (var p in matchedProcs)
-        {
-            try
-            {
-                if (!p.HasExited)
-                {
-                    p.Kill(entireProcessTree: false);
-                }
-                closed++;
-            }
-            catch { }
-            finally
-            {
-                p.Dispose();
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
             }
         }
-
-        return closed;
     }
 
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;

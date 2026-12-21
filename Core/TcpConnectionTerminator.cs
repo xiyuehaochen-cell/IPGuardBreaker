@@ -15,29 +15,28 @@ public static class TcpConnectionTerminator
     private const uint MIB_TCP_STATE_DELETE_TCB = 12;
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
-    public static int TerminateConnectionsForExecutables(IEnumerable<string> exePaths)
+    public static string CloseSummary(IEnumerable<string> exePaths)
     {
         var targetSet = new HashSet<string>(
             exePaths.Where(p => !string.IsNullOrWhiteSpace(p)).Select(Path.GetFullPath),
             StringComparer.OrdinalIgnoreCase);
 
-        if (targetSet.Count == 0)
-            return 0;
+        if (targetSet.Count == 0) return "无可核验程序";
 
         int bufferSize = 0;
         _ = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
         if (bufferSize <= 0)
-            return 0;
+            return "读取 IPv4 TCP 表失败";
 
         IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
         var pidPathCache = new Dictionary<uint, string?>();
-        int closedCount = 0;
+        int closedCount = 0, failedCount = 0;
 
         try
         {
             uint ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
             if (ret != 0)
-                return 0;
+                return "读取 IPv4 TCP 表失败";
 
             int numEntries = Marshal.ReadInt32(buffer);
             IntPtr rowPtr = IntPtr.Add(buffer, 4);
@@ -71,6 +70,7 @@ public static class TcpConnectionTerminator
                     {
                         closedCount++;
                     }
+                    else failedCount++;
                 }
             }
         }
@@ -79,7 +79,7 @@ public static class TcpConnectionTerminator
             Marshal.FreeHGlobal(buffer);
         }
 
-        return closedCount;
+        return $"主动关闭 IPv4 TCP {closedCount} 条，失败 {failedCount} 条。已有 IPv6 和 UDP 连接未核验";
     }
 
     private static string? TryGetProcessPath(uint pid)

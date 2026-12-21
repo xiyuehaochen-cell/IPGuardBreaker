@@ -10,13 +10,12 @@ public sealed class TripAlertForm : Form
 {
     public TripAlertForm(
         string reason,
-        int exeCount,
-        int filterCount,
-        int killedSockets,
+        string title,
+        string detail,
         Action onOpenMainWindow)
     {
         AutoScaleMode = AutoScaleMode.Dpi;
-        Text = "🔴 IP 熔断卫士 — 已自动切断网络";
+        Text = "IP 熔断卫士 · " + title;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -52,7 +51,7 @@ public sealed class TripAlertForm : Form
         };
         header.Controls.Add(new Label
         {
-            Text = "🔴 已自动熔断受保护软件的网络！",
+            Text = title,
             ForeColor = Color.White,
             Font = new Font("Microsoft YaHei UI", 12.5f, FontStyle.Bold),
             AutoSize = true,
@@ -60,7 +59,7 @@ public sealed class TripAlertForm : Form
         }, 0, 0);
         header.Controls.Add(new Label
         {
-            Text = "不是网络故障，是【IP 熔断卫士】为保护账号主动断开了联网",
+            Text = "请核对规则覆盖范围，未核验的程序可能仍可联网。",
             ForeColor = Color.FromArgb(254, 226, 226),
             Font = new Font("Microsoft YaHei UI", 9f),
             AutoSize = true,
@@ -90,8 +89,7 @@ public sealed class TripAlertForm : Form
         };
         var lblDetail = new Label
         {
-            Text = $"执行结果：已拦截 {exeCount} 个受保护程序（{filterCount} 条 WFP 持久化规则），并立刻断开 {killedSockets} 条活动连接。\n" +
-                   "恢复方式：请先检查并稳定您的代理节点，然后点击主界面的【🔓 手动恢复网络】。",
+            Text = detail + "\n请打开主界面查看详情，或手动恢复网络。",
             ForeColor = Color.FromArgb(51, 65, 85),
             Font = new Font("Microsoft YaHei UI", 9f),
             MaximumSize = new Size(520, 0),
@@ -115,7 +113,7 @@ public sealed class TripAlertForm : Form
 
         var btnOk = new Button
         {
-            Text = "我知道了（保持断网）",
+            Text = "我知道了",
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(12, 6, 12, 6),

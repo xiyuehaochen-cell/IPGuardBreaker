@@ -5,14 +5,15 @@ using IPGuardBreaker.Models;
 
 namespace IPGuardBreaker.Core;
 
-public sealed class IpGeoInfo
+public sealed record IpGeoInfo
 {
-    public string Ip { get; set; } = string.Empty;
-    public string CountryCode { get; set; } = string.Empty;
-    public string CountryName { get; set; } = string.Empty;
-    public string City { get; set; } = string.Empty;
-    public string Isp { get; set; } = string.Empty;
-    public DateTime CachedAt { get; set; } = DateTime.Now;
+    public string Source { get; init; } = "";
+    public string Ip { get; init; } = string.Empty;
+    public string CountryCode { get; init; } = string.Empty;
+    public string CountryName { get; init; } = string.Empty;
+    public string City { get; init; } = string.Empty;
+    public string Isp { get; init; } = string.Empty;
+    public DateTime CachedAt { get; init; } = DateTime.Now;
 
     public string DisplayLabel
     {
@@ -60,12 +61,14 @@ public sealed class IpGeoLookupService
 
     public async Task<IpGeoInfo> LookupAsync(string ip, Uri? proxyUri, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var cached = GetCached(ip);
         if (cached != null)
             return cached;
 
         using var handler = new SocketsHttpHandler
         {
+            AllowAutoRedirect = false,
             PooledConnectionLifetime = TimeSpan.Zero,
             ConnectTimeout = TimeSpan.FromSeconds(3),
             UseProxy = proxyUri != null,
@@ -73,59 +76,25 @@ public sealed class IpGeoLookupService
         };
         using var client = new HttpClient(handler)
         {
+            MaxResponseContentBufferSize = 32768,
             Timeout = TimeSpan.FromSeconds(4)
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("IPGuardBreaker/2.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(AppVersion.UserAgent);
 
         IpGeoInfo? resolved =
-            await TryIpApiAsync(client, ip, ct) ??
             await TryIpWhoIsAsync(client, ip, ct) ??
             await TryIpInfoAsync(client, ip, ct);
 
+        ct.ThrowIfCancellationRequested();
         if (resolved != null && !string.IsNullOrWhiteSpace(resolved.CountryCode))
         {
-            resolved.CachedAt = DateTime.Now;
+            resolved = resolved with { CachedAt = DateTime.Now };
             _cache[ip] = resolved;
             SaveCache();
             return resolved;
         }
 
         return new IpGeoInfo { Ip = ip };
-    }
-
-    private static async Task<IpGeoInfo?> TryIpApiAsync(HttpClient client, string ip, CancellationToken ct)
-    {
-        try
-        {
-            using var resp = await client.GetAsync(
-                $"http://ip-api.com/json/{Uri.EscapeDataString(ip)}?fields=status,countryCode,country,city,isp,org",
-                ct);
-            if (!resp.IsSuccessStatusCode) return null;
-
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-            var root = doc.RootElement;
-            if (root.TryGetProperty("status", out var st) && st.GetString() != "success")
-                return null;
-
-            var cc = GetStr(root, "countryCode");
-            if (string.IsNullOrWhiteSpace(cc)) return null;
-
-            var isp = GetStr(root, "isp");
-            if (string.IsNullOrWhiteSpace(isp)) isp = GetStr(root, "org");
-
-            return new IpGeoInfo
-            {
-                Ip = ip,
-                CountryCode = cc.ToUpperInvariant(),
-                CountryName = GetStr(root, "country"),
-                City = GetStr(root, "city"),
-                Isp = TrimIsp(isp)
-            };
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     private static async Task<IpGeoInfo?> TryIpWhoIsAsync(HttpClient client, string ip, CancellationToken ct)
@@ -137,11 +106,13 @@ public sealed class IpGeoLookupService
 
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
             var root = doc.RootElement;
+            if (!IPAddress.TryParse(GetStr(root, "ip"), out var echoed) ||
+                !IPAddress.TryParse(ip, out var requested) || !echoed.Equals(requested)) return null;
             if (root.TryGetProperty("success", out var ok) && ok.ValueKind == JsonValueKind.False)
                 return null;
 
             var cc = GetStr(root, "country_code");
-            if (string.IsNullOrWhiteSpace(cc)) return null;
+            if (!ValidCode(cc)) return null;
 
             string isp = "";
             if (root.TryGetProperty("connection", out var conn) && conn.ValueKind == JsonValueKind.Object)
@@ -154,11 +125,13 @@ public sealed class IpGeoLookupService
             {
                 Ip = ip,
                 CountryCode = cc.ToUpperInvariant(),
+                Source = "ipwho.is",
                 CountryName = GetStr(root, "country"),
                 City = GetStr(root, "city"),
                 Isp = TrimIsp(isp)
             };
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return null;
@@ -174,22 +147,28 @@ public sealed class IpGeoLookupService
 
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
             var root = doc.RootElement;
+            if (!IPAddress.TryParse(GetStr(root, "ip"), out var echoed) ||
+                !IPAddress.TryParse(ip, out var requested) || !echoed.Equals(requested)) return null;
             var cc = GetStr(root, "country");
-            if (string.IsNullOrWhiteSpace(cc)) return null;
+            if (!ValidCode(cc)) return null;
 
             return new IpGeoInfo
             {
                 Ip = ip,
                 CountryCode = cc.ToUpperInvariant(),
                 City = GetStr(root, "city"),
+                Source = "ipinfo.io",
                 Isp = TrimIsp(GetStr(root, "org"))
             };
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             return null;
         }
     }
+
+    private static bool ValidCode(string code) => code.Length == 2 && code.All(char.IsAsciiLetter);
 
     private static string GetStr(JsonElement el, string prop)
     {
@@ -217,7 +196,8 @@ public sealed class IpGeoLookupService
 
                 foreach (var item in items)
                 {
-                    if (!string.IsNullOrWhiteSpace(item.Ip) && (DateTime.Now - item.CachedAt) < CacheTtl)
+                    if (item.Source is ("ipwho.is" or "ipinfo.io") && !string.IsNullOrWhiteSpace(item.Ip) &&
+                        ValidCode(item.CountryCode) && item.CachedAt <= DateTime.Now && DateTime.Now - item.CachedAt < CacheTtl)
                     {
                         _cache[item.Ip] = item;
                     }
@@ -241,7 +221,7 @@ public sealed class IpGeoLookupService
                     .OrderByDescending(v => v.CachedAt)
                     .Take(500)
                     .ToList();
-                File.WriteAllText(
+                AtomicFile.Write(
                     AppConfig.GeoCacheFilePath,
                     JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = true }));
             }

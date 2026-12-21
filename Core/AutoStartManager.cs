@@ -106,7 +106,7 @@ public static class AutoStartManager
         {
             StartInfo = new ProcessStartInfo
             {
-                FileName = "schtasks.exe",
+                FileName = Path.Combine(Environment.SystemDirectory, "schtasks.exe"),
                 Arguments = arguments,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -115,9 +115,12 @@ public static class AutoStartManager
             }
         };
         proc.Start();
-        var stdout = proc.StandardOutput.ReadToEnd();
-        var stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(10000);
-        return (proc.ExitCode, (stdout + " " + stderr).Trim());
+        var stdout = proc.StandardOutput.ReadToEndAsync();
+        var stderr = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(10000))
+            throw new TimeoutException("任务计划程序超时，稍后重新核对设置。");
+        if (!Task.WaitAll([stdout, stderr], 2000))
+            throw new TimeoutException("未能读取任务计划程序的结果。");
+        return (proc.ExitCode, (stdout.Result + " " + stderr.Result).Trim());
     }
 }
