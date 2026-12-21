@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using IPGuardBreaker.Models;
 using Microsoft.Win32;
 
@@ -15,13 +16,21 @@ public sealed record IpProbeResult(
 
 public sealed class IpMonitorService : IDisposable
 {
-    private static readonly string[] IpEndpoints =
+    private static readonly string[] Ipv4Endpoints =
     [
         "https://api4.ipify.org",
         "https://ipv4.icanhazip.com",
-        "https://checkip.amazonaws.com",
         "https://v4.ident.me",
-        "https://api.ip.sb/ip"
+        "https://api-ipv4.ip.sb/ip",
+        "https://checkip.amazonaws.com"
+    ];
+
+    private static readonly string[] Ipv6FallbackEndpoints =
+    [
+        "https://api6.ipify.org",
+        "https://ipv6.icanhazip.com",
+        "https://v6.ident.me",
+        "https://api-ipv6.ip.sb/ip"
     ];
 
     private readonly SemaphoreSlim _probeLock = new(1, 1);
@@ -558,41 +567,66 @@ public sealed class IpMonitorService : IDisposable
         client.DefaultRequestHeaders.UserAgent.ParseAdd("IPGuardBreaker/2.0");
 
         string? lastError = null;
-        foreach (var url in IpEndpoints)
+
+        // 1. Prefer IPv4 endpoints strictly (prevents false IP-jump alerts between IPv4 & IPv6 of the same node)
+        foreach (var url in Ipv4Endpoints)
         {
             if (ct.IsCancellationRequested)
                 break;
 
-            try
+            var (ok, ipStr, err) = await TryFetchIpAsync(client, url, AddressFamily.InterNetwork, ct);
+            if (ok && ipStr != null)
             {
-                using var resp = await client.GetAsync(url, ct);
-                if (!resp.IsSuccessStatusCode)
-                {
-                    lastError = $"HTTP {(int)resp.StatusCode}";
-                    continue;
-                }
+                var geo = await GeoLookup.LookupAsync(ipStr, proxyUri, ct);
+                return new IpProbeResult(true, ipStr, geo, url, proxyLabel, null, DateTime.Now);
+            }
+            if (err != null) lastError = err;
+        }
 
-                var raw = (await resp.Content.ReadAsStringAsync(ct)).Trim();
-                if (IPAddress.TryParse(raw, out var parsed))
-                {
-                    var ipStr = parsed.ToString();
-                    var geo = await GeoLookup.LookupAsync(ipStr, proxyUri, ct);
-                    return new IpProbeResult(true, ipStr, geo, url, proxyLabel, null, DateTime.Now);
-                }
+        // 2. Fallback to IPv6 ONLY if all IPv4 endpoints failed (supports pure IPv6-only proxy nodes)
+        foreach (var url in Ipv6FallbackEndpoints)
+        {
+            if (ct.IsCancellationRequested)
+                break;
 
-                lastError = "返回内容非有效 IP";
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            var (ok, ipStr, err) = await TryFetchIpAsync(client, url, AddressFamily.InterNetworkV6, ct);
+            if (ok && ipStr != null)
             {
-                throw;
+                var geo = await GeoLookup.LookupAsync(ipStr, proxyUri, ct);
+                return new IpProbeResult(true, ipStr, geo, url, proxyLabel, null, DateTime.Now);
             }
-            catch (Exception ex)
-            {
-                lastError = ex.InnerException?.Message ?? ex.Message;
-            }
+            if (err != null) lastError = err;
         }
 
         return new IpProbeResult(false, null, null, null, proxyLabel, lastError ?? "所有检测节点不可达", DateTime.Now);
+    }
+
+    private static async Task<(bool Ok, string? Ip, string? Error)> TryFetchIpAsync(
+        HttpClient client,
+        string url,
+        AddressFamily expectedFamily,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var resp = await client.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode)
+                return (false, null, $"HTTP {(int)resp.StatusCode}");
+
+            var raw = (await resp.Content.ReadAsStringAsync(ct)).Trim();
+            if (IPAddress.TryParse(raw, out var parsed) && parsed.AddressFamily == expectedFamily)
+                return (true, parsed.ToString(), null);
+
+            return (false, null, "返回地址族不匹配或非有效 IP");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return (false, null, ex.InnerException?.Message ?? ex.Message);
+        }
     }
 
     public static (Uri? ProxyUri, string Label) ReadWindowsSystemProxy()
