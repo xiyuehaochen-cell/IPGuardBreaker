@@ -58,6 +58,7 @@ public sealed class MainForm : Form
     private Label _lblBaselineHeader = null!;
     private Label _lblBaselineIp = null!;
     private Label _lblBaselineGeo = null!;
+    private Label _lblWhitelistPreview = null!;
     private Label _lblDeviation = null!;
     private Label _lblLastCheck = null!;
 
@@ -385,6 +386,7 @@ public sealed class MainForm : Form
         cardCur.Controls.Add(colCur);
 
         var cardBase = CreateRoundedCard(new Padding(16, 14, 16, 14));
+        cardBase.AutoScroll = true;
         var colBase = CreateVerticalStack();
         _lblBaselineHeader = CreateMutedLabel("锁定安全基准 IP");
         _lblBaselineIp = new Label
@@ -403,9 +405,18 @@ public sealed class MainForm : Form
             AutoSize = true,
             Margin = new Padding(0)
         };
+        _lblWhitelistPreview = new Label
+        {
+            Text = "",
+            Font = new Font("Consolas", 10.2f, FontStyle.Bold),
+            AutoSize = true,
+            Visible = false,
+            Margin = new Padding(0, 4, 0, 0)
+        };
         colBase.Controls.Add(_lblBaselineHeader, 0, 0);
         colBase.Controls.Add(_lblBaselineIp, 0, 1);
         colBase.Controls.Add(_lblBaselineGeo, 0, 2);
+        colBase.Controls.Add(_lblWhitelistPreview, 0, 3);
         cardBase.Controls.Add(colBase);
 
         var cardDev = CreateRoundedCard(new Padding(16, 14, 16, 14));
@@ -1118,6 +1129,7 @@ public sealed class MainForm : Form
         _lblProxyChannel.ForeColor = _palette.TextMuted;
         _lblBaselineIp.ForeColor = _palette.Accent;
         _lblBaselineGeo.ForeColor = _palette.TextMuted;
+        _lblWhitelistPreview.ForeColor = _palette.Accent;
         _lblLastCheck.ForeColor = _palette.TextMuted;
         _lblHistoryStats.ForeColor = _palette.TextPrimary;
 
@@ -1160,7 +1172,7 @@ public sealed class MainForm : Form
             {
                 cb.ForeColor = _palette.TextPrimary;
             }
-            else if (c is Label lbl && lbl != _lblCurrentIp && lbl != _lblCurrentGeo && lbl != _lblBaselineIp && lbl != _lblDeviation)
+            else if (c is Label lbl && lbl != _lblCurrentIp && lbl != _lblCurrentGeo && lbl != _lblBaselineIp && lbl != _lblWhitelistPreview && lbl != _lblDeviation)
             {
                 var tag = lbl.Tag as string;
                 lbl.ForeColor = tag switch
@@ -1705,13 +1717,58 @@ public sealed class MainForm : Form
 
     private void UpdateAllVisualStates()
     {
-        _lblBaselineHeader.Text = _config.UseWhitelistMode
-            ? $"安全白名单模式（共 {_config.Whitelist.Count} 个 IP）"
-            : "锁定安全基准 IP（单 IP 严锁）";
-        _lblBaselineIp.Text = string.IsNullOrWhiteSpace(_config.BaselineIp) ? "未锁定" : _config.BaselineIp;
-        _lblBaselineGeo.Text = !string.IsNullOrWhiteSpace(_config.BaselineGeoLabel)
-            ? _config.BaselineGeoLabel
-            : (_config.BaselineLockedAt.HasValue ? $"锁定于 {_config.BaselineLockedAt.Value:MM-dd HH:mm}" : "等待锁定");
+        if (_config.UseWhitelistMode)
+        {
+            var allIps = new List<(string Ip, string Label)>();
+            foreach (var w in _config.Whitelist)
+            {
+                var shortGeo = string.IsNullOrWhiteSpace(w.GeoLabel)
+                    ? (string.IsNullOrWhiteSpace(w.Note) ? "" : w.Note)
+                    : w.GeoLabel.Split('·')[0].Trim();
+                allIps.Add((w.Ip, shortGeo));
+            }
+            if (!string.IsNullOrWhiteSpace(_config.BaselineIp) &&
+                !allIps.Any(x => string.Equals(x.Ip, _config.BaselineIp, StringComparison.OrdinalIgnoreCase)))
+            {
+                var shortGeo = string.IsNullOrWhiteSpace(_config.BaselineGeoLabel)
+                    ? "基准"
+                    : _config.BaselineGeoLabel.Split('·')[0].Trim();
+                allIps.Insert(0, (_config.BaselineIp, shortGeo));
+            }
+
+            _lblBaselineHeader.Text = $"安全白名单模式（共 {allIps.Count} 个 IP）";
+            _lblBaselineIp.Visible = false;
+            _lblBaselineGeo.Visible = false;
+            _lblWhitelistPreview.Visible = true;
+
+            if (allIps.Count == 0)
+            {
+                _lblWhitelistPreview.Text = "暂无白名单 IP";
+            }
+            else
+            {
+                var cur = _monitor.LastDetectedIp;
+                var lines = allIps.Select(x =>
+                {
+                    bool isCur = !string.IsNullOrWhiteSpace(cur) && string.Equals(cur, x.Ip, StringComparison.OrdinalIgnoreCase);
+                    var mark = isCur ? "●" : "○";
+                    var tag = string.IsNullOrWhiteSpace(x.Label) ? "" : $"  [{x.Label}]";
+                    return $"{mark} {x.Ip}{tag}";
+                });
+                _lblWhitelistPreview.Text = string.Join(Environment.NewLine, lines);
+            }
+        }
+        else
+        {
+            _lblBaselineHeader.Text = "锁定安全基准 IP（单 IP 严锁）";
+            _lblBaselineIp.Visible = true;
+            _lblBaselineGeo.Visible = true;
+            _lblWhitelistPreview.Visible = false;
+            _lblBaselineIp.Text = string.IsNullOrWhiteSpace(_config.BaselineIp) ? "未锁定" : _config.BaselineIp;
+            _lblBaselineGeo.Text = !string.IsNullOrWhiteSpace(_config.BaselineGeoLabel)
+                ? _config.BaselineGeoLabel
+                : (_config.BaselineLockedAt.HasValue ? $"锁定于 {_config.BaselineLockedAt.Value:MM-dd HH:mm}" : "等待锁定");
+        }
 
         int tripAt = _config.MaxAllowedDeviations + 1;
         _lblDeviation.Text = $"{_monitor.ConsecutiveDeviations} / {tripAt}";

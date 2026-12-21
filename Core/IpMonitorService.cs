@@ -16,13 +16,17 @@ public sealed record IpProbeResult(
 
 public sealed class IpMonitorService : IDisposable
 {
-    private static readonly string[] Ipv4Endpoints =
+    private static readonly string[] Ipv4PrimaryRace =
+    [
+        "https://checkip.amazonaws.com",
+        "https://ipv4.icanhazip.com",
+        "https://api4.ipify.org"
+    ];
+
+    private static readonly string[] Ipv4SecondaryRace =
     [
         "https://api-ipv4.ip.sb/ip",
-        "https://v4.ident.me",
-        "https://ipv4.icanhazip.com",
-        "https://checkip.amazonaws.com",
-        "https://api4.ipify.org"
+        "https://v4.ident.me"
     ];
 
     private static readonly string[] Ipv6FallbackEndpoints =
@@ -187,17 +191,26 @@ public sealed class IpMonitorService : IDisposable
                 if (!string.IsNullOrWhiteSpace(prevIp) &&
                     !string.Equals(prevIp, result.IpAddress, StringComparison.OrdinalIgnoreCase))
                 {
-                    RecordHistory(new IpHistoryEntry
+                    var cfg = _getConfig();
+                    bool bothWhitelisted = cfg.UseWhitelistMode &&
+                                           cfg.IsIpAllowed(prevIp) &&
+                                           cfg.IsIpAllowed(result.IpAddress);
+
+                    // Do not spam history with "IP跳变" when both IPs are explicitly trusted in whitelist
+                    if (!bothWhitelisted)
                     {
-                        EventType = IsInGracePeriod ? "宽限期切换" : "IP跳变",
-                        PreviousIp = prevIp,
-                        CurrentIp = result.IpAddress,
-                        GeoLabel = result.GeoInfo?.DisplayLabel ?? "",
-                        ProxyChannel = result.ProxyChannel,
-                        Detail = IsInGracePeriod
-                            ? "换节点宽限期内出口 IP 变更"
-                            : $"检测到出口 IP 变更 ({prevIp} → {result.IpAddress})"
-                    });
+                        RecordHistory(new IpHistoryEntry
+                        {
+                            EventType = IsInGracePeriod ? "宽限期切换" : "IP跳变",
+                            PreviousIp = prevIp,
+                            CurrentIp = result.IpAddress,
+                            GeoLabel = result.GeoInfo?.DisplayLabel ?? "",
+                            ProxyChannel = result.ProxyChannel,
+                            Detail = IsInGracePeriod
+                                ? "换节点宽限期内出口 IP 变更"
+                                : $"检测到出口 IP 变更 ({prevIp} → {result.IpAddress})"
+                        });
+                    }
                 }
             }
 
@@ -555,16 +568,16 @@ public sealed class IpMonitorService : IDisposable
         using var handler = new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.Zero,
-            ConnectTimeout = TimeSpan.FromSeconds(3),
+            ConnectTimeout = TimeSpan.FromSeconds(5),
             UseProxy = proxyUri != null,
             Proxy = proxyUri != null ? new WebProxy(proxyUri) : null
         };
 
         using var client = new HttpClient(handler)
         {
-            Timeout = TimeSpan.FromSeconds(5)
+            Timeout = TimeSpan.FromSeconds(8)
         };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("IPGuardBreaker/2.0");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("IPGuardBreaker/2.2");
 
         string? lastError = null;
         var cfg = _getConfig();
@@ -572,42 +585,78 @@ public sealed class IpMonitorService : IDisposable
                               IPAddress.TryParse(cfg.BaselineIp, out var baseAddr) &&
                               baseAddr.AddressFamily == AddressFamily.InterNetwork;
 
-        // 1. Prefer IPv4 endpoints strictly (fastest endpoints first)
-        foreach (var url in Ipv4Endpoints)
+        // 1. Concurrent race across high-capacity IPv4 endpoints (fast & resilient during peak congestion)
+        var (ok1, ip1, url1, err1) = await RaceEndpointsAsync(client, Ipv4PrimaryRace, AddressFamily.InterNetwork, ct);
+        if (ok1 && ip1 != null)
         {
-            if (ct.IsCancellationRequested)
-                break;
-
-            var (ok, ipStr, err) = await TryFetchIpAsync(client, url, AddressFamily.InterNetwork, ct);
-            if (ok && ipStr != null)
-            {
-                var geo = await GeoLookup.LookupAsync(ipStr, proxyUri, ct);
-                return new IpProbeResult(true, ipStr, geo, url, proxyLabel, null, DateTime.Now);
-            }
-            if (err != null) lastError = err;
+            var geo = await GeoLookup.LookupAsync(ip1, proxyUri, ct);
+            return new IpProbeResult(true, ip1, geo, url1, proxyLabel, null, DateTime.Now);
         }
+        if (err1 != null) lastError = err1;
 
-        // 2. Only fall back to IPv6 when baseline is NOT already an IPv4 address.
-        //    If baseline is IPv4 and all IPv4 probes transiently timed out, returning an IPv6
-        //    would guarantee a false IP-jump alert against the IPv4 baseline.
+        // 2. Secondary IPv4 race if primary group all failed
+        var (ok2, ip2, url2, err2) = await RaceEndpointsAsync(client, Ipv4SecondaryRace, AddressFamily.InterNetwork, ct);
+        if (ok2 && ip2 != null)
+        {
+            var geo = await GeoLookup.LookupAsync(ip2, proxyUri, ct);
+            return new IpProbeResult(true, ip2, geo, url2, proxyLabel, null, DateTime.Now);
+        }
+        if (err2 != null) lastError = err2;
+
+        // 3. Only fall back to IPv6 when baseline is NOT already an IPv4 address.
         if (!baselineIsIpv4)
         {
-            foreach (var url in Ipv6FallbackEndpoints)
+            var (ok6, ip6, url6, err6) = await RaceEndpointsAsync(client, Ipv6FallbackEndpoints, AddressFamily.InterNetworkV6, ct);
+            if (ok6 && ip6 != null)
             {
-                if (ct.IsCancellationRequested)
-                    break;
-
-                var (ok, ipStr, err) = await TryFetchIpAsync(client, url, AddressFamily.InterNetworkV6, ct);
-                if (ok && ipStr != null)
-                {
-                    var geo = await GeoLookup.LookupAsync(ipStr, proxyUri, ct);
-                    return new IpProbeResult(true, ipStr, geo, url, proxyLabel, null, DateTime.Now);
-                }
-                if (err != null) lastError = err;
+                var geo = await GeoLookup.LookupAsync(ip6, proxyUri, ct);
+                return new IpProbeResult(true, ip6, geo, url6, proxyLabel, null, DateTime.Now);
             }
+            if (err6 != null) lastError = err6;
         }
 
         return new IpProbeResult(false, null, null, null, proxyLabel, lastError ?? "所有检测节点不可达", DateTime.Now);
+    }
+
+    private static async Task<(bool Ok, string? Ip, string? Endpoint, string? Error)> RaceEndpointsAsync(
+        HttpClient client,
+        string[] urls,
+        AddressFamily expectedFamily,
+        CancellationToken outerCt)
+    {
+        using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+        var tasks = urls.Select(async u =>
+        {
+            var (ok, ip, err) = await TryFetchIpAsync(client, u, expectedFamily, raceCts.Token);
+            return (ok, ip, url: u, err);
+        }).ToList();
+
+        string? lastErr = null;
+        while (tasks.Count > 0)
+        {
+            var finished = await Task.WhenAny(tasks);
+            tasks.Remove(finished);
+            try
+            {
+                var res = await finished;
+                if (res.ok && res.ip != null)
+                {
+                    raceCts.Cancel();
+                    return (true, res.ip, res.url, null);
+                }
+                if (res.err != null) lastErr = res.err;
+            }
+            catch (OperationCanceledException) when (outerCt.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex.Message;
+            }
+        }
+
+        return (false, null, null, lastErr);
     }
 
     private static async Task<(bool Ok, string? Ip, string? Error)> TryFetchIpAsync(
