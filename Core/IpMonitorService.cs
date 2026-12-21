@@ -18,11 +18,11 @@ public sealed class IpMonitorService : IDisposable
 {
     private static readonly string[] Ipv4Endpoints =
     [
-        "https://api4.ipify.org",
-        "https://ipv4.icanhazip.com",
-        "https://v4.ident.me",
         "https://api-ipv4.ip.sb/ip",
-        "https://checkip.amazonaws.com"
+        "https://v4.ident.me",
+        "https://ipv4.icanhazip.com",
+        "https://checkip.amazonaws.com",
+        "https://api4.ipify.org"
     ];
 
     private static readonly string[] Ipv6FallbackEndpoints =
@@ -562,13 +562,17 @@ public sealed class IpMonitorService : IDisposable
 
         using var client = new HttpClient(handler)
         {
-            Timeout = TimeSpan.FromSeconds(4)
+            Timeout = TimeSpan.FromSeconds(5)
         };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("IPGuardBreaker/2.0");
 
         string? lastError = null;
+        var cfg = _getConfig();
+        bool baselineIsIpv4 = !string.IsNullOrWhiteSpace(cfg.BaselineIp) &&
+                              IPAddress.TryParse(cfg.BaselineIp, out var baseAddr) &&
+                              baseAddr.AddressFamily == AddressFamily.InterNetwork;
 
-        // 1. Prefer IPv4 endpoints strictly (prevents false IP-jump alerts between IPv4 & IPv6 of the same node)
+        // 1. Prefer IPv4 endpoints strictly (fastest endpoints first)
         foreach (var url in Ipv4Endpoints)
         {
             if (ct.IsCancellationRequested)
@@ -583,19 +587,24 @@ public sealed class IpMonitorService : IDisposable
             if (err != null) lastError = err;
         }
 
-        // 2. Fallback to IPv6 ONLY if all IPv4 endpoints failed (supports pure IPv6-only proxy nodes)
-        foreach (var url in Ipv6FallbackEndpoints)
+        // 2. Only fall back to IPv6 when baseline is NOT already an IPv4 address.
+        //    If baseline is IPv4 and all IPv4 probes transiently timed out, returning an IPv6
+        //    would guarantee a false IP-jump alert against the IPv4 baseline.
+        if (!baselineIsIpv4)
         {
-            if (ct.IsCancellationRequested)
-                break;
-
-            var (ok, ipStr, err) = await TryFetchIpAsync(client, url, AddressFamily.InterNetworkV6, ct);
-            if (ok && ipStr != null)
+            foreach (var url in Ipv6FallbackEndpoints)
             {
-                var geo = await GeoLookup.LookupAsync(ipStr, proxyUri, ct);
-                return new IpProbeResult(true, ipStr, geo, url, proxyLabel, null, DateTime.Now);
+                if (ct.IsCancellationRequested)
+                    break;
+
+                var (ok, ipStr, err) = await TryFetchIpAsync(client, url, AddressFamily.InterNetworkV6, ct);
+                if (ok && ipStr != null)
+                {
+                    var geo = await GeoLookup.LookupAsync(ipStr, proxyUri, ct);
+                    return new IpProbeResult(true, ipStr, geo, url, proxyLabel, null, DateTime.Now);
+                }
+                if (err != null) lastError = err;
             }
-            if (err != null) lastError = err;
         }
 
         return new IpProbeResult(false, null, null, null, proxyLabel, lastError ?? "所有检测节点不可达", DateTime.Now);

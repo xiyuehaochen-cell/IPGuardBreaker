@@ -64,6 +64,21 @@ internal static class Program
         using var monitor = new IpMonitorService(() => cfg, () => false);
         var probe = monitor.CheckNowAsync(evaluateTrip: false).GetAwaiter().GetResult();
 
+        // UI construction smoke test (catches WinForms layout/SplitContainer exceptions at build time!)
+        bool uiOk = false;
+        string uiErr = "";
+        try
+        {
+            ApplicationConfiguration.Initialize();
+            using var form = new MainForm(startMinimized: true);
+            form.CreateControl();
+            uiOk = true;
+        }
+        catch (Exception ex)
+        {
+            uiErr = ex.Message;
+        }
+
         var report =
             $"FWPM_FILTER0_SIZE={filterSize} (expected 200){Environment.NewLine}" +
             $"APP_ID_RESOLVED={appIdOk} (sample={sample}){Environment.NewLine}" +
@@ -71,10 +86,11 @@ internal static class Program
             $"PROXY_DETECTOR={proxyStatus.SummaryLabel} (AnyActive={proxyStatus.IsAnyProxyActive}){Environment.NewLine}" +
             $"ACTIVE_PROTECTED_APPS={string.Join(", ", activeApps)}{Environment.NewLine}" +
             $"AUTOSTART_ENABLED={AutoStartManager.IsEnabled()}{Environment.NewLine}" +
+            $"UI_SMOKE_OK={uiOk} UI_ERR={uiErr}{Environment.NewLine}" +
             $"PROBE_OK={probe.Success} IP={probe.IpAddress} GEO={probe.GeoInfo?.DisplayLabel} CC={probe.GeoInfo?.CountryCode} ENDPOINT={probe.EndpointUsed} ERR={probe.ErrorMessage}";
 
         var reportPath = Path.Combine(Path.GetTempPath(), "ipguard_selftest.txt");
         File.WriteAllText(reportPath, report);
-        return (filterSize == 200 && appIdOk && exes.Count > 0 && probe.Success) ? 0 : 2;
+        return (filterSize == 200 && appIdOk && exes.Count > 0 && probe.Success && uiOk) ? 0 : 2;
     }
 }

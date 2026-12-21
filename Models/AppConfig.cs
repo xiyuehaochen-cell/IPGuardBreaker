@@ -51,6 +51,15 @@ public sealed class AppConfig
     public string BlockedCountryCodes { get; set; } = "CN,HK,MO,RU,IR,KP,BY,CU,SY";
     public bool UseWhitelistMode { get; set; } = false;
     public bool MinimizeToTrayOnClose { get; set; } = true;
+    public bool DarkMode { get; set; } = false;
+
+    // Persisted user window & draggable pane layout
+    public int WindowWidth { get; set; } = 0;
+    public int WindowHeight { get; set; } = 0;
+    public int OuterSplitterDistance { get; set; } = 0;
+    public int TopSplitterDistance { get; set; } = 0;
+    public int IpLeftSplitterDistance { get; set; } = 0;
+    public int IpRightSplitterDistance { get; set; } = 0;
 
     public bool BreakerTrippedPersisted { get; set; } = false;
     public string? LastTripReason { get; set; }
