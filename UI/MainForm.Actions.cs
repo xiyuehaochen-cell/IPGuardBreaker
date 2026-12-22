@@ -183,11 +183,78 @@ internal sealed partial class MainForm
     {
         if (!TrustPolicy.CanTrust(_config, p)) { MessageBox.Show("归属地未知或命中地区限制，未加入白名单。"); return; }
         if (_config.Whitelist.Any(w => w.Ip == p.IpAddress)) { MessageBox.Show("此地址已在白名单中。"); return; }
-        _config.Whitelist.Add(new() { Ip = p.IpAddress!, GeoLabel = p.GeoInfo?.DisplayLabel ?? "", Note = note });
+        _config.Whitelist.Add(new()
+        {
+            Ip = p.IpAddress!,
+            GeoLabel = p.GeoInfo?.DisplayLabel ?? "",
+            CountryCode = p.GeoInfo?.CountryCode ?? "",
+            Asn = p.GeoInfo?.Asn ?? "",
+            Note = note
+        });
         _config.TrustListInitialized = true;
         SaveConfig();
         RefreshWhitelistView();
         AppendLog($"已添加白名单地址 {p.IpAddress}。", Color.LightGreen);
+    }
+
+    private async Task BackfillTrustedRegionAsnAsync()
+    {
+        if (_closing) return;
+        var ipsToFill = new List<string>();
+        if (_config.UseWhitelistMode)
+        {
+            foreach (var w in _config.Whitelist)
+                if (string.IsNullOrWhiteSpace(w.CountryCode) || string.IsNullOrWhiteSpace(w.Asn))
+                    ipsToFill.Add(w.Ip);
+        }
+        else if (!string.IsNullOrWhiteSpace(_config.BaselineIp) &&
+                 (string.IsNullOrWhiteSpace(_config.BaselineCountryCode) || string.IsNullOrWhiteSpace(_config.BaselineAsn)))
+        {
+            ipsToFill.Add(_config.BaselineIp);
+        }
+        if (ipsToFill.Count == 0) return;
+
+        bool changed = false;
+        var cur = _monitor.Current;
+        if (cur?.Success == true && !string.IsNullOrWhiteSpace(cur.IpAddress) && cur.GeoInfo != null)
+            changed |= _config.EnrichTrustedGeo(cur.IpAddress, cur.GeoInfo.CountryCode, cur.GeoInfo.Asn, cur.GeoInfo.DisplayLabel);
+
+        var remaining = ipsToFill
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(ip =>
+            {
+                var cached = _network.GeoLookup.GetCached(ip);
+                if (cached != null)
+                {
+                    changed |= _config.EnrichTrustedGeo(ip, cached.CountryCode, cached.Asn, cached.DisplayLabel);
+                    return string.IsNullOrWhiteSpace(cached.CountryCode) || string.IsNullOrWhiteSpace(cached.Asn);
+                }
+                return true;
+            })
+            .ToList();
+
+        if (remaining.Count > 0 && !_monitor.IsStandingBy)
+        {
+            var ct = _shutdown.Token;
+            var proxyUri = NetworkProbe.ReadWindowsSystemProxy().ProxyUri;
+            foreach (var ip in remaining.Take(10))
+            {
+                if (_closing || ct.IsCancellationRequested) break;
+                var info = await Task.Run(() => _network.GeoLookup.LookupAsync(ip, proxyUri, ct), ct);
+                if (_closing) return;
+                changed |= _config.EnrichTrustedGeo(ip, info.CountryCode, info.Asn, info.DisplayLabel);
+            }
+        }
+
+        if (changed && !_closing)
+        {
+            SaveConfig();
+            RefreshWhitelistView();
+            UpdateAllVisualStates();
+            var asns = _config.GetTrustedRegionAsns();
+            if (asns.Count > 0)
+                AppendLog($"已自动补全受信任机房 ASN：{string.Join("，", asns.Select(a => $"{a.CountryCode} · {a.Asn}"))}。", Color.LightGreen);
+        }
     }
 
     private void AddManualIpToWhitelist() => Run(async () =>
@@ -199,9 +266,9 @@ internal sealed partial class MainForm
         var note = PromptText("白名单备注", $"{ip} 的备注（可选）", "手动添加");
         if (note == null) return;
         var geo = _network.GeoLookup.GetCached(ip);
-        if (geo == null && _config.InstantTripOnBlockedRegion)
+        if (geo == null && (_config.InstantTripOnBlockedRegion || _config.AllowSameCountryAsn))
         {
-            if (Choose("核验地区", $"将通过 HTTPS 归属地服务查询 {ip}，用于检查地区限制。", "取消", "查询并添加") == 0) return;
+            if (Choose("核验地区与运营商", $"将通过 HTTPS 归属地服务查询 {ip}，用于检查地区限制与运营商 ASN。", "取消", "查询并添加") == 0) return;
             var ct = _shutdown.Token;
             geo = await Task.Run(() => _network.GeoLookup.LookupAsync(ip, NetworkProbe.ReadWindowsSystemProxy().ProxyUri, ct), ct);
             ct.ThrowIfCancellationRequested();

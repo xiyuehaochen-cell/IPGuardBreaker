@@ -18,12 +18,14 @@ internal static class TrustPolicy
     public static bool Same(IpProbeResult? shown, IpProbeResult? current) =>
         Valid(shown) && Valid(current) && shown!.IpAddress == current!.IpAddress &&
         shown.GeoInfo?.CountryCode == current.GeoInfo?.CountryCode &&
+        shown.GeoInfo?.Asn == current.GeoInfo?.Asn &&
         shown.ProxyChannel == current.ProxyChannel;
 
     public static bool TryTrust(AppConfig cfg, IpProbeResult? sample, string note)
     {
         if (!CanTrust(cfg, sample)) return false;
-        cfg.SetBaseline(sample!.IpAddress!, sample.GeoInfo?.DisplayLabel, note, sample.CheckedAt);
+        cfg.SetBaseline(sample!.IpAddress!, sample.GeoInfo?.DisplayLabel, note, sample.CheckedAt,
+            sample.GeoInfo?.CountryCode, sample.GeoInfo?.Asn);
         return true;
     }
 }
@@ -185,7 +187,9 @@ internal sealed class IpMonitorService : IAsyncDisposable
                 LastSuccess = p;
                 WaitingForConfirmation = false;
                 if (before != null && p.IpAddress != before.IpAddress &&
-                    !(_config.UseWhitelistMode && _config.IsIpAllowed(p.IpAddress!) && _config.IsIpAllowed(before.IpAddress!)))
+                    !((_config.UseWhitelistMode || _config.AllowSameCountryAsn) &&
+                      _config.IsAllowed(p.IpAddress!, p.GeoInfo?.CountryCode, p.GeoInfo?.Asn) &&
+                      _config.IsAllowed(before.IpAddress!, before.GeoInfo?.CountryCode, before.GeoInfo?.Asn)))
                 {
                     IpHistoryStore.Add(new() { EventType = IsInGracePeriod ? "宽限期切换" : "IP跳变",
                         PreviousIp = before.IpAddress!, CurrentIp = p.IpAddress!, GeoLabel = p.GeoInfo?.DisplayLabel ?? "",
@@ -230,7 +234,13 @@ internal sealed class IpMonitorService : IAsyncDisposable
                 else WaitingForConfirmation = true;
                 return;
             }
-            if (cfg.IsIpAllowed(p.IpAddress!))
+            if (cfg.IsIpAllowed(p.IpAddress!) &&
+                cfg.EnrichTrustedGeo(p.IpAddress!, p.GeoInfo?.CountryCode, p.GeoInfo?.Asn, p.GeoInfo?.DisplayLabel))
+            {
+                _save();
+                Changed?.Invoke();
+            }
+            if (cfg.IsAllowed(p.IpAddress!, p.GeoInfo?.CountryCode, p.GeoInfo?.Asn))
             {
                 ResetDeviationCount();
                 return;
@@ -239,9 +249,14 @@ internal sealed class IpMonitorService : IAsyncDisposable
 
         ConsecutiveDeviations++;
         if (ConsecutiveDeviations > cfg.MaxAllowedDeviations)
-            TripTriggered?.Invoke(new(TrustPolicy.Valid(p)
-                ? $"连续偏离 {ConsecutiveDeviations} 次，当前地址 {p.IpAddress}"
-                : $"探测失败计入偏离，累计 {ConsecutiveDeviations} 次", p));
+        {
+            string reason = TrustPolicy.Valid(p)
+                ? (cfg.AllowSameCountryAsn && p.GeoInfo != null
+                    ? $"连续偏离 {ConsecutiveDeviations} 次，当前地址 {p.IpAddress} ({p.GeoInfo.DisplayLabel})"
+                    : $"连续偏离 {ConsecutiveDeviations} 次，当前地址 {p.IpAddress}")
+                : $"探测失败计入偏离，累计 {ConsecutiveDeviations} 次";
+            TripTriggered?.Invoke(new(reason, p));
+        }
     }
 
     private async Task DelayAsync(int seconds, CancellationToken ct)

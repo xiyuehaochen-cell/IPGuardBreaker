@@ -330,15 +330,16 @@ internal sealed partial class MainForm
         {
             var shown = _monitor.Current;
             bool alreadyTrusted = shown != null && !string.IsNullOrWhiteSpace(shown.IpAddress) &&
-                                  _config.IsIpAllowed(shown.IpAddress) && !_config.IsForbidden(shown.GeoInfo?.CountryCode);
+                                  _config.IsAllowed(shown.IpAddress, shown.GeoInfo?.CountryCode, shown.GeoInfo?.Asn) &&
+                                  !_config.IsForbidden(shown.GeoInfo?.CountryCode);
             bool canTrust = !alreadyTrusted && TrustPolicy.CanTrust(_config, shown);
             string description = shown == null
                 ? "未确认当前出口。仅恢复不会信任旧地址。\n仅恢复会保留原有策略，监控仍可能再次熔断。"
                 : alreadyTrusted
-                    ? $"确认的出口为 {shown.IpAddress} · {shown.GeoInfo?.DisplayLabel} · {shown.ProxyChannel}。\n此地址已在当前安全基准/白名单内，恢复前将再次核对地址和地区。"
+                    ? $"确认的出口为 {shown.IpAddress} · {shown.GeoInfo?.DisplayLabel} · {shown.ProxyChannel}。\n此地址已符合当前安全信任策略，恢复前将再次核对地址、地区与运营商。"
                     : $"确认的出口为 {shown.IpAddress} · {shown.GeoInfo?.DisplayLabel} · {shown.ProxyChannel}。\n" +
                       (canTrust
-                          ? "当前地址尚未加入信任，恢复前将再次核对地址和地区。\n仅恢复会保留原有策略，监控仍可能再次熔断。"
+                          ? "当前地址尚未加入信任，恢复前将再次核对地址、地区与运营商。\n仅恢复会保留原有策略，监控仍可能再次熔断。"
                           : "当前地区受限或未知，不能将此地址设为可信。\n仅恢复会保留原有策略，监控仍可能再次熔断。");
             int answer = Choose(
                 "手动恢复网络",

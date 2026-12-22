@@ -13,8 +13,8 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>IPGuardBreaker</AssemblyName>
     <RootNamespace>IPGuardBreaker</RootNamespace>
-    <Version>2.3.0</Version>
-    <FileVersion>2.3.0.0</FileVersion>
+    <Version>2.4.0</Version>
+    <FileVersion>2.4.0.0</FileVersion>
     <Product>IPGuardBreaker - IP跳变网络熔断卫士</Product>
   </PropertyGroup>
 

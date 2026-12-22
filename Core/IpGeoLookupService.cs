@@ -13,6 +13,8 @@ public sealed record IpGeoInfo
     public string CountryName { get; init; } = string.Empty;
     public string City { get; init; } = string.Empty;
     public string Isp { get; init; } = string.Empty;
+    public string Asn { get; init; } = string.Empty;
+    public bool AsnChecked { get; init; }
     public DateTime CachedAt { get; init; } = DateTime.Now;
 
     public string DisplayLabel
@@ -28,6 +30,9 @@ public sealed record IpGeoInfo
                 parts.Add(CountryName);
             if (!string.IsNullOrWhiteSpace(Isp))
                 parts.Add(Isp);
+            if (!string.IsNullOrWhiteSpace(Asn) &&
+                (string.IsNullOrWhiteSpace(Isp) || !Isp.Contains(Asn, StringComparison.OrdinalIgnoreCase)))
+                parts.Add(Asn);
             return parts.Count > 0 ? string.Join(" · ", parts) : "未知归属地";
         }
     }
@@ -115,10 +120,18 @@ public sealed class IpGeoLookupService
             if (!ValidCode(cc)) return null;
 
             string isp = "";
+            string asn = "";
             if (root.TryGetProperty("connection", out var conn) && conn.ValueKind == JsonValueKind.Object)
             {
                 isp = GetStr(conn, "isp");
                 if (string.IsNullOrWhiteSpace(isp)) isp = GetStr(conn, "org");
+                if (conn.TryGetProperty("asn", out var asnProp))
+                {
+                    if (asnProp.ValueKind == JsonValueKind.Number && asnProp.TryGetInt64(out var asnNum) && asnNum > 0)
+                        asn = NormalizeAsn(asnNum.ToString());
+                    else if (asnProp.ValueKind == JsonValueKind.String)
+                        asn = NormalizeAsn(asnProp.GetString());
+                }
             }
 
             return new IpGeoInfo
@@ -128,7 +141,9 @@ public sealed class IpGeoLookupService
                 Source = "ipwho.is",
                 CountryName = GetStr(root, "country"),
                 City = GetStr(root, "city"),
-                Isp = TrimIsp(isp)
+                Isp = TrimIsp(isp),
+                Asn = asn,
+                AsnChecked = true
             };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -152,13 +167,19 @@ public sealed class IpGeoLookupService
             var cc = GetStr(root, "country");
             if (!ValidCode(cc)) return null;
 
+            var rawOrg = GetStr(root, "org");
+            var asn = NormalizeAsn(rawOrg);
+            var cleanIsp = StripLeadingAsn(rawOrg);
+
             return new IpGeoInfo
             {
                 Ip = ip,
                 CountryCode = cc.ToUpperInvariant(),
                 City = GetStr(root, "city"),
                 Source = "ipinfo.io",
-                Isp = TrimIsp(GetStr(root, "org"))
+                Isp = TrimIsp(cleanIsp),
+                Asn = asn,
+                AsnChecked = true
             };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -166,6 +187,28 @@ public sealed class IpGeoLookupService
         {
             return null;
         }
+    }
+
+    internal static string NormalizeAsn(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var trimmed = raw.Trim();
+        var token = trimmed.Split([' ', '\t', ',', ';'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        if (token.StartsWith("AS", StringComparison.OrdinalIgnoreCase))
+            token = token[2..];
+        if (token.Length > 0 && token.All(char.IsAsciiDigit) && ulong.TryParse(token, out var num) && num > 0)
+            return $"AS{num}";
+        return "";
+    }
+
+    private static string StripLeadingAsn(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        var trimmed = raw.Trim();
+        var firstSpace = trimmed.IndexOf(' ');
+        if (firstSpace > 2 && !string.IsNullOrEmpty(NormalizeAsn(trimmed[..firstSpace])))
+            return trimmed[(firstSpace + 1)..].Trim();
+        return trimmed;
     }
 
     private static bool ValidCode(string code) => code.Length == 2 && code.All(char.IsAsciiLetter);
@@ -197,9 +240,10 @@ public sealed class IpGeoLookupService
                 foreach (var item in items)
                 {
                     if (item.Source is ("ipwho.is" or "ipinfo.io") && !string.IsNullOrWhiteSpace(item.Ip) &&
-                        ValidCode(item.CountryCode) && item.CachedAt <= DateTime.Now && DateTime.Now - item.CachedAt < CacheTtl)
+                        ValidCode(item.CountryCode) && item.AsnChecked &&
+                        item.CachedAt <= DateTime.Now && DateTime.Now - item.CachedAt < CacheTtl)
                     {
-                        _cache[item.Ip] = item;
+                        _cache[item.Ip] = item with { Asn = NormalizeAsn(item.Asn) };
                     }
                 }
             }

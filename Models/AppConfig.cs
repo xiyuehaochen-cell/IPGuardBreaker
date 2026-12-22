@@ -15,6 +15,8 @@ public sealed class WhitelistIpEntry
     public string Ip { get; set; } = string.Empty;
     public string Note { get; set; } = string.Empty;
     public string GeoLabel { get; set; } = string.Empty;
+    public string CountryCode { get; set; } = string.Empty;
+    public string Asn { get; set; } = string.Empty;
     public DateTime AddedAt { get; set; } = DateTime.Now;
 }
 
@@ -38,6 +40,8 @@ public sealed class AppConfig
     public bool TrustListInitialized { get; set; }
     public string? BaselineIp { get; set; }
     public string? BaselineGeoLabel { get; set; }
+    public string? BaselineCountryCode { get; set; }
+    public string? BaselineAsn { get; set; }
     public DateTime? BaselineLockedAt { get; set; }
 
     /// <summary>
@@ -55,6 +59,7 @@ public sealed class AppConfig
     public bool InstantTripOnBlockedRegion { get; set; } = true;
     public string BlockedCountryCodes { get; set; } = "CN,HK,MO,RU,IR,KP,BY,CU,SY";
     public bool UseWhitelistMode { get; set; } = false;
+    public bool AllowSameCountryAsn { get; set; } = false;
     public bool MinimizeToTrayOnClose { get; set; } = true;
     public bool DarkMode { get; set; } = false;
 
@@ -100,17 +105,100 @@ public sealed class AppConfig
         ? Whitelist.Any(w => string.Equals(w.Ip, ip, StringComparison.OrdinalIgnoreCase))
         : !string.IsNullOrEmpty(BaselineIp) && string.Equals(BaselineIp, ip, StringComparison.OrdinalIgnoreCase);
 
+    public bool IsRegionAsnTrusted(string? countryCode, string? asn)
+    {
+        if (string.IsNullOrWhiteSpace(countryCode) || string.IsNullOrWhiteSpace(asn))
+            return false;
+        if (UseWhitelistMode)
+        {
+            return Whitelist.Any(w =>
+                string.Equals(w.CountryCode, countryCode, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(w.Asn, asn, StringComparison.OrdinalIgnoreCase));
+        }
+        return !string.IsNullOrEmpty(BaselineIp) &&
+               string.Equals(BaselineCountryCode, countryCode, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(BaselineAsn, asn, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool IsAllowed(string ip, string? countryCode = null, string? asn = null) =>
+        IsIpAllowed(ip) || (AllowSameCountryAsn && IsRegionAsnTrusted(countryCode, asn));
+
+    public List<(string CountryCode, string Asn)> GetTrustedRegionAsns()
+    {
+        var list = new List<(string CountryCode, string Asn)>();
+        if (UseWhitelistMode)
+        {
+            foreach (var w in Whitelist)
+            {
+                if (!string.IsNullOrWhiteSpace(w.CountryCode) && !string.IsNullOrWhiteSpace(w.Asn))
+                    list.Add((w.CountryCode.ToUpperInvariant(), w.Asn.ToUpperInvariant()));
+            }
+        }
+        else if (!string.IsNullOrEmpty(BaselineIp) &&
+                 !string.IsNullOrWhiteSpace(BaselineCountryCode) &&
+                 !string.IsNullOrWhiteSpace(BaselineAsn))
+        {
+            list.Add((BaselineCountryCode.ToUpperInvariant(), BaselineAsn.ToUpperInvariant()));
+        }
+        return list.Distinct().ToList();
+    }
+
+    public bool EnrichTrustedGeo(string ip, string? countryCode, string? asn, string? label = null)
+    {
+        if (string.IsNullOrWhiteSpace(ip) || (string.IsNullOrWhiteSpace(countryCode) && string.IsNullOrWhiteSpace(asn)))
+            return false;
+        bool changed = false;
+        var cc = countryCode?.Trim().ToUpperInvariant() ?? "";
+        var normAsn = asn?.Trim().ToUpperInvariant() ?? "";
+        if (string.Equals(BaselineIp, ip, StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(BaselineCountryCode) && cc.Length == 2) { BaselineCountryCode = cc; changed = true; }
+            if (string.IsNullOrWhiteSpace(BaselineAsn) && normAsn.Length > 0) { BaselineAsn = normAsn; changed = true; }
+            if (!string.IsNullOrWhiteSpace(label) && string.IsNullOrWhiteSpace(BaselineGeoLabel)) { BaselineGeoLabel = label; changed = true; }
+        }
+        foreach (var w in Whitelist)
+        {
+            if (!string.Equals(w.Ip, ip, StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.IsNullOrWhiteSpace(w.CountryCode) && cc.Length == 2) { w.CountryCode = cc; changed = true; }
+            if (string.IsNullOrWhiteSpace(w.Asn) && normAsn.Length > 0) { w.Asn = normAsn; changed = true; }
+            if (!string.IsNullOrWhiteSpace(label) && string.IsNullOrWhiteSpace(w.GeoLabel)) { w.GeoLabel = label; changed = true; }
+        }
+        return changed;
+    }
+
     public bool IsForbidden(string? country) => InstantTripOnBlockedRegion &&
         !string.IsNullOrWhiteSpace(country) && GetBlockedCountrySet().Contains(country);
 
     // Mutations and persistence are owned by the UI synchronization context.
-    public void SetBaseline(string ip, string? label, string note, DateTime at)
+    public void SetBaseline(string ip, string? label, string note, DateTime at, string? countryCode = null, string? asn = null)
     {
         BaselineIp = ip;
         BaselineGeoLabel = label;
+        BaselineCountryCode = string.IsNullOrWhiteSpace(countryCode) ? null : countryCode.Trim().ToUpperInvariant();
+        BaselineAsn = string.IsNullOrWhiteSpace(asn) ? null : asn.Trim().ToUpperInvariant();
         BaselineLockedAt = at;
-        if (UseWhitelistMode && !IsIpAllowed(ip))
-            Whitelist.Add(new WhitelistIpEntry { Ip = ip, GeoLabel = label ?? "", Note = note, AddedAt = at });
+        if (UseWhitelistMode)
+        {
+            var existing = Whitelist.FirstOrDefault(w => string.Equals(w.Ip, ip, StringComparison.OrdinalIgnoreCase));
+            if (existing == null)
+            {
+                Whitelist.Add(new WhitelistIpEntry
+                {
+                    Ip = ip,
+                    GeoLabel = label ?? "",
+                    CountryCode = BaselineCountryCode ?? "",
+                    Asn = BaselineAsn ?? "",
+                    Note = note,
+                    AddedAt = at
+                });
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(BaselineCountryCode)) existing.CountryCode = BaselineCountryCode;
+                if (!string.IsNullOrWhiteSpace(BaselineAsn)) existing.Asn = BaselineAsn;
+                if (!string.IsNullOrWhiteSpace(label)) existing.GeoLabel = label;
+            }
+        }
         TrustListInitialized |= UseWhitelistMode;
     }
 
@@ -193,6 +281,7 @@ public sealed class AppConfig
             InstantTripOnBlockedRegion = true,
             BlockedCountryCodes = "CN,HK,MO,RU,IR,KP,BY,CU,SY",
             UseWhitelistMode = false,
+            AllowSameCountryAsn = false,
             MinimizeToTrayOnClose = true,
             Targets = targets,
             Whitelist = new List<WhitelistIpEntry>()

@@ -81,6 +81,8 @@ internal sealed partial class MainForm : Form
     private TextBox _txtBlockedCodes = null!;
     private CheckBox _chkWhitelistMode = null!;
     private CheckBox _chkWhitelistModeQuick = null!;
+    private CheckBox _chkSameRegionAsn = null!;
+    private CheckBox _chkSameRegionAsnQuick = null!;
 
     // ListViews & Full Log
     private ListView _lvTargets = null!;
@@ -561,7 +563,7 @@ internal sealed partial class MainForm : Form
     private Panel BuildWhitelistPage()
     {
         var page = new Panel { BackColor = Color.Transparent };
-        var header = CreatePageHeader("安全 IP 白名单", "白名单模式仅信任下列条目。启用地区限制时，地区限制始终优先。");
+        var header = CreatePageHeader("安全 IP 白名单", "支持精确 IP 白名单，或开启「同国家 + 同运营商 (ASN)」动态放行。启用地区限制时，地区限制始终优先。");
 
         var modeCard = CreateRoundedCard(new Padding(16, 12, 16, 12));
         modeCard.Dock = DockStyle.Top;
@@ -569,15 +571,25 @@ internal sealed partial class MainForm : Form
         modeCard.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         modeCard.Margin = new Padding(0, 0, 0, 12);
 
+        var modeCol = CreateVerticalStack();
         _chkWhitelistModeQuick = new CheckBox
         {
-            Text = "启用多 IP 安全白名单模式（关闭则为单基准 IP 严锁模式）",
+            Text = "启用多 IP 安全白名单模式（关闭则为单基准 IP 模式）",
             AutoSize = true,
             Checked = _config.UseWhitelistMode,
             Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
+            Margin = new Padding(0, 0, 0, 6)
+        };
+        _chkSameRegionAsnQuick = new CheckBox
+        {
+            Text = "允许同国家 + 同运营商 (ASN) 动态 IP 放行（适合动态池/双出口节点；跨国、换运营商、进禁区仍熔断）",
+            AutoSize = true,
+            Checked = _config.AllowSameCountryAsn,
             Margin = new Padding(0)
         };
-        modeCard.Controls.Add(_chkWhitelistModeQuick);
+        modeCol.Controls.Add(_chkWhitelistModeQuick, 0, 0);
+        modeCol.Controls.Add(_chkSameRegionAsnQuick, 0, 1);
+        modeCard.Controls.Add(modeCol);
 
         var spacer = new Panel { Dock = DockStyle.Top, Height = 12, BackColor = Color.Transparent };
 
@@ -758,6 +770,13 @@ internal sealed partial class MainForm : Form
             Checked = _config.UseWhitelistMode,
             Margin = new Padding(0, 0, 0, 8)
         };
+        _chkSameRegionAsn = new CheckBox
+        {
+            Text = "允许同国家 + 同运营商 (ASN) 动态 IP 放行（同机房换 IP 不熔断；跨国、换运营商、进禁区仍熔断）",
+            AutoSize = true,
+            Checked = _config.AllowSameCountryAsn,
+            Margin = new Padding(0, 0, 0, 8)
+        };
 
         var rowRegion = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 0) };
         _chkBlockedRegion = new CheckBox
@@ -779,7 +798,8 @@ internal sealed partial class MainForm : Form
         colB.Controls.Add(_chkAutoStandby, 0, 1);
         colB.Controls.Add(_chkInstantBareTrip, 0, 2);
         colB.Controls.Add(_chkWhitelistMode, 0, 3);
-        colB.Controls.Add(rowRegion, 0, 4);
+        colB.Controls.Add(_chkSameRegionAsn, 0, 4);
+        colB.Controls.Add(rowRegion, 0, 5);
         cardB.Controls.Add(colB);
 
         // Card C: System & Startup
@@ -939,13 +959,13 @@ internal sealed partial class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 6,
             BackColor = Color.Transparent,
             Margin = new Padding(0),
             Padding = new Padding(0)
         };
         t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < 6; i++)
             t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         return t;
     }
@@ -1361,18 +1381,37 @@ internal sealed partial class MainForm : Form
             if (value && !_config.TrustListInitialized && _config.Whitelist.Count == 0 &&
                 _monitor.Current is { } active && active.IpAddress == _config.BaselineIp && TrustPolicy.CanTrust(_config, active))
             {
-                _config.SetBaseline(active.IpAddress!, active.GeoInfo?.DisplayLabel, "首次启用时已确认的基准", active.CheckedAt);
+                _config.SetBaseline(active.IpAddress!, active.GeoInfo?.DisplayLabel, "首次启用时已确认的基准", active.CheckedAt,
+                    active.GeoInfo?.CountryCode, active.GeoInfo?.Asn);
                 RefreshWhitelistView();
             }
             if (value) _config.TrustListInitialized = true;
             _monitor.ResetDeviationCount();
             SaveConfig();
-            AppendLog(_config.UseWhitelistMode ? $"已切换为多 IP 安全白名单模式（当前 {_config.Whitelist.Count} 个 IP）。" : "已切换为单基准严锁模式。", Color.LightSkyBlue);
+            AppendLog(_config.UseWhitelistMode ? $"已切换为多 IP 安全白名单模式（当前 {_config.Whitelist.Count} 个 IP）。" : "已切换为单基准模式。", Color.LightSkyBlue);
+            if (_config.AllowSameCountryAsn) Run(BackfillTrustedRegionAsnAsync);
+            UpdateAllVisualStates();
+        }
+
+        void SyncSameRegionAsnToggle(bool value)
+        {
+            if (_config.AllowSameCountryAsn == value) return;
+            _config.AllowSameCountryAsn = value;
+            if (_chkSameRegionAsn.Checked != value) _chkSameRegionAsn.Checked = value;
+            if (_chkSameRegionAsnQuick.Checked != value) _chkSameRegionAsnQuick.Checked = value;
+            _monitor.ResetDeviationCount();
+            SaveConfig();
+            AppendLog(value
+                ? "已启用【同国家 + 同运营商 (ASN)】动态 IP 放行（跨国、换运营商、进禁区与裸连仍触发熔断）。"
+                : "已关闭同区同运营商放行，恢复精确 IP 校验。", Color.LightSkyBlue);
+            if (value) Run(BackfillTrustedRegionAsnAsync);
             UpdateAllVisualStates();
         }
 
         _chkWhitelistMode.CheckedChanged += (_, _) => SyncWhitelistToggle(_chkWhitelistMode.Checked);
         _chkWhitelistModeQuick.CheckedChanged += (_, _) => SyncWhitelistToggle(_chkWhitelistModeQuick.Checked);
+        _chkSameRegionAsn.CheckedChanged += (_, _) => SyncSameRegionAsnToggle(_chkSameRegionAsn.Checked);
+        _chkSameRegionAsnQuick.CheckedChanged += (_, _) => SyncSameRegionAsnToggle(_chkSameRegionAsnQuick.Checked);
         _chkAutoStart.CheckedChanged += (_, _) => { if (!_suppressAutoStartEvent) Run(() => AutoStartAsync(true)); };
 
         _lvTargets.ItemChecked += (_, e) =>
@@ -1399,17 +1438,22 @@ internal sealed partial class MainForm : Form
 
     private void UpdateAllVisualStates()
     {
+        var trustedAsns = _config.GetTrustedRegionAsns();
         if (_config.UseWhitelistMode)
         {
             var allIps = new List<(string Ip, string Label)>();
             foreach (var w in _config.Whitelist)
             {
-                var shortGeo = string.IsNullOrWhiteSpace(w.GeoLabel)
-                    ? (string.IsNullOrWhiteSpace(w.Note) ? "" : w.Note)
-                    : w.GeoLabel.Split('·')[0].Trim();
+                var shortGeo = !string.IsNullOrWhiteSpace(w.CountryCode) && !string.IsNullOrWhiteSpace(w.Asn)
+                    ? $"{w.CountryCode} · {w.Asn}"
+                    : string.IsNullOrWhiteSpace(w.GeoLabel)
+                        ? (string.IsNullOrWhiteSpace(w.Note) ? "" : w.Note)
+                        : w.GeoLabel.Split('·')[0].Trim();
                 allIps.Add((w.Ip, shortGeo));
             }
-            _lblBaselineHeader.Text = $"安全白名单模式（共 {allIps.Count} 个 IP）";
+            _lblBaselineHeader.Text = _config.AllowSameCountryAsn
+                ? $"白名单 + 同区同运营商（{allIps.Count} IP / {trustedAsns.Count} 机房）"
+                : $"安全白名单模式（共 {allIps.Count} 个 IP）";
             _lblBaselineIp.Visible = false;
             _lblBaselineGeo.Visible = false;
             _lblWhitelistPreview.Visible = true;
@@ -1420,16 +1464,45 @@ internal sealed partial class MainForm : Form
             }
             else
             {
-                var cur = _monitor.Current?.IpAddress;
-                var lines = allIps.Select(x =>
+                var curProbe = _monitor.Current;
+                var cur = curProbe?.IpAddress;
+                var lines = new List<string>();
+                if (_config.AllowSameCountryAsn)
+                {
+                    var asnSummary = trustedAsns.Count > 0
+                        ? string.Join("，", trustedAsns.Select(a => $"{a.CountryCode} · {a.Asn}"))
+                        : "待补全机房 ASN（请稍候或点立即检测）";
+                    lines.Add($"机房放行: {asnSummary}");
+                }
+                bool curInExactList = !string.IsNullOrWhiteSpace(cur) &&
+                    allIps.Any(x => string.Equals(cur, x.Ip, StringComparison.OrdinalIgnoreCase));
+                if (_config.AllowSameCountryAsn && !curInExactList && !string.IsNullOrWhiteSpace(cur) &&
+                    _config.IsRegionAsnTrusted(curProbe?.GeoInfo?.CountryCode, curProbe?.GeoInfo?.Asn))
+                {
+                    lines.Add($"● {cur}  [同机房动态放行]");
+                }
+                foreach (var x in allIps)
                 {
                     bool isCur = !string.IsNullOrWhiteSpace(cur) && string.Equals(cur, x.Ip, StringComparison.OrdinalIgnoreCase);
                     var mark = isCur ? "●" : "○";
                     var tag = string.IsNullOrWhiteSpace(x.Label) ? "" : $"  [{x.Label}]";
-                    return $"{mark} {x.Ip}{tag}";
-                });
+                    lines.Add($"{mark} {x.Ip}{tag}");
+                }
                 _lblWhitelistPreview.Text = string.Join(Environment.NewLine, lines);
             }
+        }
+        else if (_config.AllowSameCountryAsn)
+        {
+            _lblBaselineHeader.Text = "同区同运营商放行（基于基准）";
+            _lblBaselineIp.Visible = true;
+            _lblBaselineGeo.Visible = true;
+            _lblWhitelistPreview.Visible = false;
+            _lblBaselineIp.Text = trustedAsns.Count > 0
+                ? $"{trustedAsns[0].CountryCode} · {trustedAsns[0].Asn}"
+                : (string.IsNullOrWhiteSpace(_config.BaselineIp) ? "未锁定" : _config.BaselineIp);
+            _lblBaselineGeo.Text = string.IsNullOrWhiteSpace(_config.BaselineIp)
+                ? "等待锁定基准以确定信任地区与运营商"
+                : $"基准 {_config.BaselineIp}" + (string.IsNullOrWhiteSpace(_config.BaselineGeoLabel) ? "" : $" · {_config.BaselineGeoLabel}");
         }
         else
         {
@@ -1474,7 +1547,10 @@ internal sealed partial class MainForm : Form
         foreach (var entry in _config.Whitelist)
         {
             var item = new ListViewItem(entry.Ip) { Tag = entry };
-            item.SubItems.Add(string.IsNullOrWhiteSpace(entry.GeoLabel) ? "--" : entry.GeoLabel);
+            var geoText = string.IsNullOrWhiteSpace(entry.GeoLabel) ? "--" : entry.GeoLabel;
+            if (!string.IsNullOrWhiteSpace(entry.Asn) && !geoText.Contains(entry.Asn, StringComparison.OrdinalIgnoreCase))
+                geoText = geoText == "--" ? $"{entry.CountryCode} · {entry.Asn}".Trim(' ', '·') : $"{geoText} · {entry.Asn}";
+            item.SubItems.Add(geoText);
             item.SubItems.Add(entry.Note);
             item.SubItems.Add(entry.AddedAt.ToString("yyyy-MM-dd HH:mm"));
             _lvWhitelist.Items.Add(item);

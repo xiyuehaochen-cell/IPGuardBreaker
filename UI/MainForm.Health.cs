@@ -91,10 +91,20 @@ internal sealed partial class MainForm
             (title, subtitle, level) = ("地区受限", "地区限制优先于白名单", 3);
         else if (_config.InstantTripOnBlockedRegion && string.IsNullOrWhiteSpace(p.GeoInfo?.CountryCode))
             (title, subtitle, level) = ("地区待确认", "当前无法核对地区，暂不自动新增信任", 2);
-        else if (_monitor.ConsecutiveDeviations > 0 || !_config.IsIpAllowed(p.IpAddress!))
-            (title, subtitle, level) = ("出口未受信任", "当前地址未通过基准或白名单校验", 2);
-        else (title, subtitle, level) = ("监控运行中",
-            (_config.UseWhitelistMode ? "白名单" : "单 IP 基准") + $" · 连续偏离 {_config.MaxAllowedDeviations + 1} 次触发 · 监测本工具的出口", 5);
+        else if (_monitor.ConsecutiveDeviations > 0 || !_config.IsAllowed(p.IpAddress!, p.GeoInfo?.CountryCode, p.GeoInfo?.Asn))
+            (title, subtitle, level) = ("出口未受信任", "当前地址未通过基准、白名单或同区同运营商校验", 2);
+        else
+        {
+            string modeLabel = (_config.UseWhitelistMode, _config.AllowSameCountryAsn) switch
+            {
+                (true, true) => "白名单 + 同区同运营商",
+                (true, false) => "白名单",
+                (false, true) => "单基准 + 同区同运营商",
+                (false, false) => "单 IP 基准"
+            };
+            (title, subtitle, level) = ("监控运行中",
+                modeLabel + $" · 连续偏离 {_config.MaxAllowedDeviations + 1} 次触发 · 监测本工具的出口", 5);
+        }
 
         if (_saveError != null)
         {

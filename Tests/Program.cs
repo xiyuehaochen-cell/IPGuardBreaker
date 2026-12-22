@@ -23,8 +23,8 @@ async Task Test(string name, Func<Task> run)
     finally { AppConfig.TestDirectory = null; dir.Delete(true); }
 }
 
-static IpProbeResult Sample(string? ip = A, string code = "ZZ", string channel = "test", DateTime? at = null)
-    => new(ip != null, ip, ip == null ? null : new IpGeoInfo { Ip = ip, CountryCode = code }, null,
+static IpProbeResult Sample(string? ip = A, string code = "ZZ", string channel = "test", DateTime? at = null, string asn = "")
+    => new(ip != null, ip, ip == null ? null : new IpGeoInfo { Ip = ip, CountryCode = code, Asn = asn, AsnChecked = true }, null,
         channel, ip == null ? "simulated failure" : null, at ?? DateTime.Now);
 
 static IpMonitorService MonitorFor(AppConfig cfg, params IpProbeResult[] values)
@@ -354,7 +354,7 @@ await Test("12 count final outcomes once; ignore reasons and maintenance", () =>
 
 await Test("13 x64 layout and assembly version", () =>
 {
-    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.3.0");
+    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.4.0");
     return Task.CompletedTask;
 });
 
@@ -490,6 +490,67 @@ await Test("11 outer cancellation remains cancellation rather than a failed addr
     try { await race; throw new Exception("missing cancellation"); }
     catch (OperationCanceledException) { }
     Assert(h.Canceled == 1);
+});
+
+await Test("15 NormalizeAsn parses ipwho.is numeric and ipinfo.io org formats consistently", () =>
+{
+    Assert(IpGeoLookupService.NormalizeAsn("16509") == "AS16509");
+    Assert(IpGeoLookupService.NormalizeAsn("as16509") == "AS16509");
+    Assert(IpGeoLookupService.NormalizeAsn("AS16509 Amazon.com, Inc.") == "AS16509");
+    Assert(IpGeoLookupService.NormalizeAsn("not-an-asn") == "");
+    Assert(IpGeoLookupService.NormalizeAsn("") == "");
+    return Task.CompletedTask;
+});
+
+await Test("15 SameCountryAsn allows dynamic IP within same country and ASN in single and whitelist modes", async () =>
+{
+    var cfgSingle = new AppConfig { AllowSameCountryAsn = true };
+    cfgSingle.SetBaseline(A, "JP · Tokyo · Amazon.com, Inc. · AS16509", "test", DateTime.Now, "JP", "AS16509");
+    await using var monSingle = MonitorFor(cfgSingle, Sample(B, "JP", asn: "AS16509"));
+    int trips = 0;
+    monSingle.TripTriggered += _ => trips++;
+    await monSingle.CheckNowAsync();
+    Assert(trips == 0 && monSingle.ConsecutiveDeviations == 0);
+
+    var cfgWl = new AppConfig { UseWhitelistMode = true, AllowSameCountryAsn = true };
+    cfgWl.SetBaseline(A, "JP · Tokyo · Amazon.com, Inc. · AS16509", "test", DateTime.Now, "JP", "AS16509");
+    Assert(cfgWl.IsAllowed(B, "JP", "AS16509"));
+    cfgWl.Whitelist.Clear();
+    Assert(!cfgWl.IsAllowed(B, "JP", "AS16509"));
+});
+
+await Test("15 SameCountryAsn still trips on cross-country, cross-ASN, missing ASN, or blocked region", async () =>
+{
+    var cfg = new AppConfig { AllowSameCountryAsn = true, MaxAllowedDeviations = 0, BlockedCountryCodes = "CN,HK" };
+    cfg.SetBaseline(A, "JP · Tokyo · Amazon.com, Inc. · AS16509", "test", DateTime.Now, "JP", "AS16509");
+
+    // Cross-country same ASN -> trip
+    Assert(!cfg.IsAllowed(B, "US", "AS16509"));
+    // Cross-ASN same country -> trip
+    Assert(!cfg.IsAllowed(B, "JP", "AS20473"));
+    // Missing ASN -> fail-closed
+    Assert(!cfg.IsAllowed(B, "JP", ""));
+
+    int trips = 0;
+    await using var mon = MonitorFor(cfg,
+        Sample(B, "US", asn: "AS16509"),
+        Sample(B, "JP", asn: "AS20473"),
+        Sample(B, "HK", asn: "AS16509"));
+    mon.TripTriggered += _ => trips++;
+    await mon.CheckNowAsync();
+    await mon.CheckNowAsync();
+    await mon.CheckNowAsync();
+    Assert(trips == 3);
+});
+
+await Test("15 EnrichTrustedGeo backfills missing CountryCode and ASN for legacy whitelist entries", () =>
+{
+    var cfg = new AppConfig { UseWhitelistMode = true, AllowSameCountryAsn = true };
+    cfg.Whitelist.Add(new WhitelistIpEntry { Ip = A, GeoLabel = "JP · Tokyo · Amazon.com, Inc." });
+    Assert(!cfg.IsAllowed(B, "JP", "AS16509"));
+    Assert(cfg.EnrichTrustedGeo(A, "JP", "AS16509", "JP · Tokyo · Amazon.com, Inc. · AS16509"));
+    Assert(cfg.IsAllowed(B, "JP", "AS16509"));
+    return Task.CompletedTask;
 });
 
 Console.WriteLine($"{total-failures}/{total} tests passed. Failures: {failures}");
