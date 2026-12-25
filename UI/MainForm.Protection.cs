@@ -166,7 +166,7 @@ internal sealed partial class MainForm
                 if (_closing || IsDisposed) return;
                 if (_monitor.IsRunning && !_isTripped && !_monitor.IsInGracePeriod)
                 {
-                    if (!_monitor.IsStandingBy || reason != "网卡或路由变化")
+                    if (!_monitor.IsStandingBy || !reason.StartsWith("网卡", StringComparison.Ordinal))
                         AppendLog($"感知到{reason}，立即复核代理与出口状态。", Color.LightSkyBlue);
                     _monitor.WakeNow();
                 }
@@ -339,7 +339,7 @@ internal sealed partial class MainForm
         if (request is { Manual: false } && !_closing)
         {
             _activeAlertForm?.Close();
-            _activeAlertForm = new TripAlertForm(reason, title + " · " + outcome, detail, ShowMainWindow);
+            _activeAlertForm = new TripAlertForm(reason, title + " · " + outcome, detail, ShowMainWindow, _palette);
             _activeAlertForm.Show();
         }
         UpdateAllVisualStates();
@@ -396,7 +396,15 @@ internal sealed partial class MainForm
                 }
                 await _monitor.WithFreshAsync(async fresh =>
                 {
-                    if (!TrustPolicy.Same(shown, fresh) || (answer == 2 && !TrustPolicy.CanTrust(_config, fresh)))
+                    bool sameOrTrustedAsn = TrustPolicy.Same(shown, fresh) ||
+                        (answer == 1 && alreadyTrusted && _config.AllowSameCountryAsn &&
+                         TrustPolicy.Valid(fresh) &&
+                         shown.ProxyChannel == fresh.ProxyChannel &&
+                         string.Equals(shown.GeoInfo?.CountryCode, fresh.GeoInfo?.CountryCode, StringComparison.OrdinalIgnoreCase) &&
+                         string.Equals(shown.GeoInfo?.Asn, fresh.GeoInfo?.Asn, StringComparison.OrdinalIgnoreCase) &&
+                         !_config.IsForbidden(fresh.GeoInfo?.CountryCode) &&
+                         _config.IsAllowed(fresh.IpAddress!, fresh.GeoInfo?.CountryCode, fresh.GeoInfo?.Asn));
+                    if (!sameOrTrustedAsn || (answer == 2 && !TrustPolicy.CanTrust(_config, fresh)))
                     {
                         MessageBox.Show("出口已变化、复核失败或策略发生变化。规则未清除，请重新确认。", "恢复已取消");
                         return;

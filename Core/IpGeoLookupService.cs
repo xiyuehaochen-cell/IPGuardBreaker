@@ -88,7 +88,8 @@ public sealed class IpGeoLookupService
 
         IpGeoInfo? resolved =
             await TryIpWhoIsAsync(client, ip, ct) ??
-            await TryIpInfoAsync(client, ip, ct);
+            await TryIpInfoAsync(client, ip, ct) ??
+            await TryIpSbAsync(client, ip, ct);
 
         ct.ThrowIfCancellationRequested();
         if (resolved != null && !string.IsNullOrWhiteSpace(resolved.CountryCode))
@@ -189,6 +190,52 @@ public sealed class IpGeoLookupService
         }
     }
 
+    private static async Task<IpGeoInfo?> TryIpSbAsync(HttpClient client, string ip, CancellationToken ct)
+    {
+        try
+        {
+            using var resp = await client.GetAsync($"https://api.ip.sb/geoip/{Uri.EscapeDataString(ip)}", ct);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            var root = doc.RootElement;
+            if (!IPAddress.TryParse(GetStr(root, "ip"), out var echoed) ||
+                !IPAddress.TryParse(ip, out var requested) || !echoed.Equals(requested)) return null;
+            var cc = GetStr(root, "country_code");
+            if (!ValidCode(cc)) return null;
+
+            string asn = "";
+            if (root.TryGetProperty("asn", out var asnProp))
+            {
+                if (asnProp.ValueKind == JsonValueKind.Number && asnProp.TryGetInt64(out var asnNum) && asnNum > 0)
+                    asn = NormalizeAsn(asnNum.ToString());
+                else if (asnProp.ValueKind == JsonValueKind.String)
+                    asn = NormalizeAsn(asnProp.GetString());
+            }
+
+            string isp = GetStr(root, "asn_organization");
+            if (string.IsNullOrWhiteSpace(isp)) isp = GetStr(root, "isp");
+            if (string.IsNullOrWhiteSpace(isp)) isp = GetStr(root, "organization");
+
+            return new IpGeoInfo
+            {
+                Ip = ip,
+                CountryCode = cc.ToUpperInvariant(),
+                CountryName = GetStr(root, "country"),
+                City = GetStr(root, "city"),
+                Source = "api.ip.sb",
+                Isp = TrimIsp(isp),
+                Asn = asn,
+                AsnChecked = true
+            };
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch
+        {
+            return null;
+        }
+    }
+
     internal static string NormalizeAsn(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return "";
@@ -239,7 +286,7 @@ public sealed class IpGeoLookupService
 
                 foreach (var item in items)
                 {
-                    if (item.Source is ("ipwho.is" or "ipinfo.io") && !string.IsNullOrWhiteSpace(item.Ip) &&
+                    if (item.Source is ("ipwho.is" or "ipinfo.io" or "api.ip.sb") && !string.IsNullOrWhiteSpace(item.Ip) &&
                         ValidCode(item.CountryCode) && item.AsnChecked &&
                         item.CachedAt <= DateTime.Now && DateTime.Now - item.CachedAt < CacheTtl)
                     {

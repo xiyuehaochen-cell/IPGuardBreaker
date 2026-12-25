@@ -193,10 +193,15 @@ await Test("07 unknown region cannot be auto-trusted on startup or grace expiry"
     Assert(cfg.BaselineIp == null && cfg.Whitelist.Count == 0 && mon.WaitingForConfirmation);
 });
 
-await Test("07 reject pre-migration cache entries with no verified source", () =>
+await Test("07 reject pre-migration cache entries with no verified source and accept api.ip.sb with AsnChecked", () =>
 {
     File.WriteAllText(AppConfig.GeoCacheFilePath, "[{\"Ip\":\"192.0.2.8\",\"CountryCode\":\"ZZ\"}]");
     Assert(new IpGeoLookupService().GetCached(A) == null);
+    var now = DateTime.Now.ToString("O");
+    File.WriteAllText(AppConfig.GeoCacheFilePath,
+        $"[{{{{\"Ip\":\"192.0.2.8\",\"CountryCode\":\"JP\",\"Asn\":\"AS16509\",\"AsnChecked\":true,\"Source\":\"api.ip.sb\",\"CachedAt\":\"{now}\"}}}}]".Replace("{{", "{").Replace("}}", "}"));
+    var cached = new IpGeoLookupService().GetCached(A);
+    Assert(cached != null && cached.Source == "api.ip.sb" && cached.Asn == "AS16509");
     return Task.CompletedTask;
 });
 
@@ -354,7 +359,7 @@ await Test("12 count final outcomes once; ignore reasons and maintenance", () =>
 
 await Test("13 x64 layout and assembly version", () =>
 {
-    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.5.0");
+    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.5.1");
     return Task.CompletedTask;
 });
 
@@ -632,12 +637,16 @@ await Test("16 WakeNow interrupts long polling delay immediately", async () =>
     Assert(probes >= 2);
 });
 
-await Test("16 EnvironmentWatcher starts, deduplicates no-op proxy writes, and disposes cleanly", () =>
+await Test("16 EnvironmentWatcher starts, deduplicates no-op proxy and noisy adapter events, and disposes cleanly", () =>
 {
     Assert(!EnvironmentWatcher.HasProxyChanged((true, "http://127.0.0.1:7897"), (true, "http://127.0.0.1:7897")));
     Assert(EnvironmentWatcher.HasProxyChanged((true, "http://127.0.0.1:7897"), (false, "")));
     Assert(EnvironmentWatcher.HasProxyChanged((false, ""), (true, "http://127.0.0.1:7897")));
     Assert(EnvironmentWatcher.HasProxyChanged((true, "http://127.0.0.1:7897"), (true, "http://127.0.0.1:7890")));
+    Assert(EnvironmentWatcher.IsNoisyVirtualAdapter("Teredo Tunneling Pseudo-Interface", "Microsoft Teredo Tunneling Adapter"));
+    Assert(EnvironmentWatcher.IsNoisyVirtualAdapter("本地连接* 2", "Microsoft Wi-Fi Direct Virtual Adapter #2"));
+    Assert(!EnvironmentWatcher.IsNoisyVirtualAdapter("本地连接", "Sangfor aTrust VNIC"));
+    Assert(!EnvironmentWatcher.IsNoisyVirtualAdapter("WLAN", "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC"));
     using var watcher = new EnvironmentWatcher();
     watcher.Start();
     return Task.CompletedTask;

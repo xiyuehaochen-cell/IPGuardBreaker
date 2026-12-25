@@ -12,8 +12,10 @@ public sealed class TripAlertForm : Form
         string reason,
         string title,
         string detail,
-        Action onOpenMainWindow)
+        Action onOpenMainWindow,
+        ThemePalette? palette = null)
     {
+        var p = palette ?? ThemePalette.Light;
         AutoScaleMode = AutoScaleMode.Dpi;
         Text = "IP 熔断卫士 · " + title;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -22,7 +24,8 @@ public sealed class TripAlertForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         TopMost = true;
         ShowInTaskbar = true;
-        BackColor = Color.White;
+        BackColor = p.CardBg;
+        ForeColor = p.TextPrimary;
         Font = new Font("Microsoft YaHei UI", 9.5f);
         ClientSize = new Size(580, 310);
 
@@ -81,7 +84,7 @@ public sealed class TripAlertForm : Form
         var lblReason = new Label
         {
             Text = $"触发原因：\n{reason}",
-            ForeColor = Color.FromArgb(127, 29, 29),
+            ForeColor = p.IsDark ? Color.FromArgb(252, 165, 165) : Color.FromArgb(127, 29, 29),
             Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold),
             MaximumSize = new Size(520, 0),
             AutoSize = true,
@@ -90,7 +93,7 @@ public sealed class TripAlertForm : Form
         var lblDetail = new Label
         {
             Text = detail + "\n请打开主界面查看详情，或手动恢复网络。",
-            ForeColor = Color.FromArgb(51, 65, 85),
+            ForeColor = p.TextSecondary,
             Font = new Font("Microsoft YaHei UI", 9f),
             MaximumSize = new Size(520, 0),
             AutoSize = true,
@@ -116,7 +119,7 @@ public sealed class TripAlertForm : Form
             WrapContents = false,
             Padding = new Padding(16, 10, 16, 10),
             Margin = new Padding(0),
-            BackColor = Color.FromArgb(248, 250, 252)
+            BackColor = p.SubtleBg
         };
 
         var btnOk = new Button
@@ -126,12 +129,12 @@ public sealed class TripAlertForm : Form
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(12, 6, 12, 6),
             FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(226, 232, 240),
-            ForeColor = Color.FromArgb(15, 23, 42),
+            BackColor = p.IsDark ? Color.FromArgb(51, 65, 85) : Color.FromArgb(226, 232, 240),
+            ForeColor = p.TextPrimary,
             Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
             Cursor = Cursors.Hand
         };
-        btnOk.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
+        btnOk.FlatAppearance.BorderColor = p.CardBorder;
         btnOk.Click += (_, _) => Close();
 
         var btnOpen = new Button

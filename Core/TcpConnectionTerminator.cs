@@ -23,20 +23,29 @@ public static class TcpConnectionTerminator
 
         if (targetSet.Count == 0) return "无可核验程序";
 
-        int bufferSize = 0;
-        _ = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-        if (bufferSize <= 0)
-            return "读取 IPv4 TCP 表失败";
-
-        IntPtr buffer = Marshal.AllocHGlobal(bufferSize);
+        const uint ERROR_INSUFFICIENT_BUFFER = 122;
+        IntPtr buffer = IntPtr.Zero;
         var pidPathCache = new Dictionary<uint, string?>();
         int closedCount = 0, failedCount = 0;
 
         try
         {
-            uint ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-            if (ret != 0)
+            int bufferSize = 0;
+            _ = GetExtendedTcpTable(IntPtr.Zero, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (bufferSize <= 0)
                 return "读取 IPv4 TCP 表失败";
+
+            uint ret = ERROR_INSUFFICIENT_BUFFER;
+            for (int attempt = 0; attempt < 3 && ret == ERROR_INSUFFICIENT_BUFFER; attempt++)
+            {
+                if (buffer != IntPtr.Zero) { Marshal.FreeHGlobal(buffer); buffer = IntPtr.Zero; }
+                int allocSize = checked(bufferSize + 8192);
+                buffer = Marshal.AllocHGlobal(allocSize);
+                bufferSize = allocSize;
+                ret = GetExtendedTcpTable(buffer, ref bufferSize, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+            }
+            if (ret != 0 || buffer == IntPtr.Zero)
+                return $"读取 IPv4 TCP 表失败 (错误码 {ret})";
 
             int numEntries = Marshal.ReadInt32(buffer);
             IntPtr rowPtr = IntPtr.Add(buffer, 4);
@@ -76,7 +85,8 @@ public static class TcpConnectionTerminator
         }
         finally
         {
-            Marshal.FreeHGlobal(buffer);
+            if (buffer != IntPtr.Zero)
+                Marshal.FreeHGlobal(buffer);
         }
 
         return $"主动关闭 IPv4 TCP {closedCount} 条，失败 {failedCount} 条。已有 IPv6 和 UDP 连接未核验";

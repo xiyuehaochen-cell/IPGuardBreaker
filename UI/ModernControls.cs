@@ -655,6 +655,17 @@ public sealed class ThemedListView : ListView
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            var img = SmallImageList;
+            SmallImageList = null;
+            img?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
     [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int SetWindowTheme(IntPtr hwnd, string? pszSubAppName, string? pszSubIdList);
 

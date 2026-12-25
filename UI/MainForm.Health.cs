@@ -43,7 +43,9 @@ internal sealed partial class MainForm
             }
             else
             {
-                string msg = $"检测到校园/企业 VPN ({names}) 已连线，正在立刻复核代理出口。请确认系统代理未被覆盖，且勿开启 TUN。";
+                string msg = _monitor.IsStandingBy
+                    ? $"检测到校园/企业 VPN ({names}) 已连线（当前处于无代理待机，开启代理后将自动复核出口）。"
+                    : $"检测到校园/企业 VPN ({names}) 已连线，正在立刻复核代理出口。请确认系统代理未被覆盖，且勿开启 TUN。";
                 AppendLog(msg, Color.Gold);
                 AppConfig.AppendAuditLog("[VPN感知] " + msg);
                 Notify("检测到校园/企业 VPN 活跃", msg, ToolTipIcon.Warning);

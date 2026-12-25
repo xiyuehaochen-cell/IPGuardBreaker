@@ -1,12 +1,14 @@
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 
 namespace IPGuardBreaker.Core;
 
 /// <summary>
 /// Event-driven OS listener that wakes monitoring immediately when:
-/// 1. Windows System Proxy registry key changes (e.g., Sangfor/aTrust overwrites ProxyEnable/ProxyServer)
-/// 2. Network adapters or IP routes change (e.g., Campus VPN connects, TUN toggles, Wi-Fi reconnects)
+/// 1. Windows System Proxy registry key actually changes (ignoring no-op Proxy Guard rewrites)
+/// 2. Meaningful network interfaces / IPv4 / TUN / Conflict VPN states actually change
+///    (ignoring Windows IPv6 RA / Teredo / Wi-Fi Direct background chatter)
 /// </summary>
 internal sealed class EnvironmentWatcher : IDisposable
 {
@@ -19,7 +21,9 @@ internal sealed class EnvironmentWatcher : IDisposable
     private readonly AutoResetEvent _regEvent = new(false);
     private readonly object _debounceLock = new();
     private DateTime _lastEmitUtc = DateTime.MinValue;
+    private DateTime _lastNetEmitUtc = DateTime.MinValue;
     private (bool Enabled, string Server) _lastProxySnapshot;
+    private string _lastNetworkSnapshot = "";
     private Thread? _regThread;
     private bool _disposed;
 
@@ -34,10 +38,47 @@ internal sealed class EnvironmentWatcher : IDisposable
     internal static bool HasProxyChanged((bool Enabled, string Server) prev, (bool Enabled, string Server) current) =>
         prev.Enabled != current.Enabled || !string.Equals(prev.Server, current.Server, StringComparison.OrdinalIgnoreCase);
 
+    internal static bool IsNoisyVirtualAdapter(string? name, string? description)
+    {
+        var combined = $"{name} {description}".ToLowerInvariant();
+        return combined.Contains("teredo") ||
+               combined.Contains("isatap") ||
+               combined.Contains("wi-fi direct") ||
+               combined.Contains("6to4") ||
+               combined.Contains("kernel debug");
+    }
+
+    internal static string ReadNetworkSnapshot()
+    {
+        try
+        {
+            var entries = new List<string>();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                if (IsNoisyVirtualAdapter(nic.Name, nic.Description)) continue;
+
+                var v4s = nic.GetIPProperties().UnicastAddresses
+                    .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+                    .Select(a => a.Address.ToString())
+                    .OrderBy(ip => ip, StringComparer.Ordinal);
+                entries.Add($"{nic.Name}|{nic.Description}|{string.Join(",", v4s)}");
+            }
+            entries.Sort(StringComparer.OrdinalIgnoreCase);
+            return string.Join(";", entries);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
     public void Start()
     {
         if (_disposed || _regThread != null) return;
         _lastProxySnapshot = ReadProxySnapshot();
+        _lastNetworkSnapshot = ReadNetworkSnapshot();
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
 
@@ -49,8 +90,28 @@ internal sealed class EnvironmentWatcher : IDisposable
         _regThread.Start();
     }
 
-    private void OnNetworkAddressChanged(object? sender, EventArgs e) => EmitDebounced("网卡或路由变化");
-    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => EmitDebounced("网络状态变化");
+    private void OnNetworkAddressChanged(object? sender, EventArgs e) => HandleNetworkEvent("网卡或 IPv4 路由变化");
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => HandleNetworkEvent("网络连通状态变化");
+
+    private void HandleNetworkEvent(string reason)
+    {
+        if (_disposed) return;
+        var current = ReadNetworkSnapshot();
+        lock (_debounceLock)
+        {
+            if (string.Equals(_lastNetworkSnapshot, current, StringComparison.OrdinalIgnoreCase))
+                return; // Ignore IPv6 RA / Teredo / temporary privacy-address chatter
+            var now = DateTime.UtcNow;
+            if ((now - _lastNetEmitUtc).TotalMilliseconds < 1500)
+            {
+                _lastNetworkSnapshot = current;
+                return;
+            }
+            _lastNetworkSnapshot = current;
+            _lastNetEmitUtc = now;
+        }
+        EmitDebounced(reason);
+    }
 
     private void EmitDebounced(string reason)
     {
