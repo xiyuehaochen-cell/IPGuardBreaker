@@ -39,7 +39,7 @@ await Test("01 partial coverage excludes paths that failed to resolve", () =>
     var mem = new FakeStore { RejectB = true };
     var report = new Protection(mem).Inspect(["A", "B", "A"], "test");
     Assert(!report.Full && report.Verified.SequenceEqual(["A"]) && report.Expected.Length == 2 &&
-        report.Active == 2 && report.Outcome == "partial");
+        report.Active == 4 && report.Outcome == "partial");
     return Task.CompletedTask;
 });
 
@@ -157,7 +157,7 @@ await Test("05 previously stored A cannot cover new B at startup", () =>
     var engine = new Protection(new FakeStore());
     engine.Inspect(["A"],"test");
     var check = engine.Inspect(["B"]);
-    Assert(!check.Full && check.Active == 2 && check.Verified.Length == 0);
+    Assert(!check.Full && check.Active == 4 && check.Verified.Length == 0);
     Assert(engine.Inspect(["B"], "repair").Full);
     return Task.CompletedTask;
 });
@@ -220,7 +220,7 @@ await Test("08 monitor fault becomes visible and is restartable", async () =>
 
 await Test("08 repeated start/stop awaits in-flight cancellation", async () =>
 {
-    var cfg = new AppConfig { AutoStandbyWhenNoProxy = false, InstantTripOnBareProtectedApp = false };
+    var cfg = new AppConfig { AutoStandbyWhenNoProxy = false, InstantTripOnBareProtectedApp = false, WarnOnConflictVpn = false };
     var entered = new SemaphoreSlim(0);
     int active = 0, max = 0;
     await using var mon = new IpMonitorService(cfg, () => false, async ct =>
@@ -354,7 +354,7 @@ await Test("12 count final outcomes once; ignore reasons and maintenance", () =>
 
 await Test("13 x64 layout and assembly version", () =>
 {
-    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.4.0");
+    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.5.0");
     return Task.CompletedTask;
 });
 
@@ -416,7 +416,7 @@ await Test("04 consecutive grace sessions cannot reuse a stale completion", asyn
 
 await Test("04 automatic grace expiration keeps the baseline on timeout", async () =>
 {
-    var cfg = new AppConfig { BaselineIp = A, AutoStandbyWhenNoProxy = false, InstantTripOnBareProtectedApp = false };
+    var cfg = new AppConfig { BaselineIp = A, AutoStandbyWhenNoProxy = false, InstantTripOnBareProtectedApp = false, WarnOnConflictVpn = false };
     var clock = new ManualClock();
     var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     await using var mon = new IpMonitorService(cfg, () => false, _ => Task.FromResult(Sample(null)),
@@ -475,7 +475,7 @@ await Test("09 failure to save after confirmed restore does not change rule outc
     try { AppConfig.TestDirectory = file; new AppConfig().Save(); }
     catch (IOException) { failed = true; }
     finally { AppConfig.TestDirectory = root; }
-    Assert(failed && removal.Removed == 2 && removal.After.Rules.Count == 0);
+    Assert(failed && removal.Removed == 4 && removal.After.Rules.Count == 0);
     return Task.CompletedTask;
 });
 
@@ -553,6 +553,96 @@ await Test("15 EnrichTrustedGeo backfills missing CountryCode and ASN for legacy
     return Task.CompletedTask;
 });
 
+await Test("16 4-layer WFP verification upgrades legacy 2-rule outbound trips without clearing existing rules", () =>
+{
+    var mem = new FakeStore();
+    mem.Items.AddRange([new(1, "A", Families.V4), new(2, "A", Families.V6)]);
+    var engine = new Protection(mem);
+    var before = engine.Inspect(["A"]);
+    Assert(!before.Full && before.Active == 2 && before.Verified.Length == 0 && before.Warnings.Any(w => w.Contains("入站")));
+    var repaired = engine.Inspect(["A"], "upgrade-4layer");
+    Assert(repaired.Full && repaired.Active == 4 && repaired.Verified.SequenceEqual(["A"]) && mem.Clears == 0);
+    return Task.CompletedTask;
+});
+
+await Test("16 conflict VPN adapter classifier separates campus VPNs from Clash TUN and physical NICs", () =>
+{
+    Assert(ProxyStateDetector.IsConflictVpnAdapter("本地连接", "Sangfor aTrust VNIC"));
+    Assert(ProxyStateDetector.IsConflictVpnAdapter("以太网 3", "Sangfor SSL VPN CS Support System VNIC"));
+    Assert(ProxyStateDetector.IsConflictVpnAdapter("VPN", "Cisco AnyConnect Secure Mobility Client Virtual Miniport"));
+    Assert(!ProxyStateDetector.IsConflictVpnAdapter("Meta", "Wintun Userspace Tunnel"));
+    Assert(!ProxyStateDetector.IsConflictVpnAdapter("Mihomo", "Clash Meta Tunnel"));
+    Assert(!ProxyStateDetector.IsConflictVpnAdapter("WLAN", "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC"));
+    return Task.CompletedTask;
+});
+
+await Test("16 conflict VPN state emits alerts on connect, TUN coexistence, and disconnect", async () =>
+{
+    var cfg = new AppConfig { BaselineIp = A, CheckIntervalSeconds = 2, WarnOnConflictVpn = true };
+    var statuses = new Queue<LocalStatus>([
+        new LocalStatus(true, "系统代理 127.0.0.1:7897", [], false, ["Sangfor aTrust VNIC"]),
+        new LocalStatus(true, "系统代理 + TUN(Meta)", [], true, ["Sangfor aTrust VNIC"]),
+        new LocalStatus(true, "系统代理 127.0.0.1:7897", [], false, [])
+    ]);
+    var events = new List<(string[] Vpns, bool TunConflict)>();
+    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var clock = new ManualClock();
+    await using var mon = new IpMonitorService(cfg, () => false,
+        _ => Task.FromResult(Sample(A, "JP", asn: "AS16509")),
+        _ =>
+        {
+            var s = statuses.Count > 0 ? statuses.Dequeue() : new LocalStatus(true, "系统代理", [], false, []);
+            return Task.FromResult(s);
+        }, cfg.Save, clock);
+    mon.ConflictVpnChanged += (vpns, tunConflict) =>
+    {
+        events.Add((vpns, tunConflict));
+        if (events.Count == 3) done.TrySetResult();
+    };
+    mon.Start();
+    for (int i = 0; i < 6 && !done.Task.IsCompleted; i++)
+    {
+        await Task.Delay(30);
+        mon.WakeNow();
+    }
+    await done.Task;
+    await mon.StopAsync();
+    Assert(events.Count == 3);
+    Assert(events[0].Vpns.SequenceEqual(["Sangfor aTrust VNIC"]) && !events[0].TunConflict);
+    Assert(events[1].Vpns.SequenceEqual(["Sangfor aTrust VNIC"]) && events[1].TunConflict);
+    Assert(events[2].Vpns.Length == 0 && !events[2].TunConflict);
+});
+
+await Test("16 WakeNow interrupts long polling delay immediately", async () =>
+{
+    var cfg = new AppConfig { BaselineIp = A, CheckIntervalSeconds = 300, AutoStandbyWhenNoProxy = false, InstantTripOnBareProtectedApp = false, WarnOnConflictVpn = false };
+    int probes = 0;
+    var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    await using var mon = new IpMonitorService(cfg, () => false, _ =>
+    {
+        if (Interlocked.Increment(ref probes) >= 2) second.TrySetResult();
+        return Task.FromResult(Sample(A));
+    }, _ => throw new NotSupportedException(), cfg.Save);
+    mon.Start();
+    while (Volatile.Read(ref probes) < 1) await Task.Delay(15);
+    await Task.Delay(30);
+    mon.WakeNow();
+    await second.Task;
+    await mon.StopAsync();
+    Assert(probes >= 2);
+});
+
+await Test("16 EnvironmentWatcher starts, deduplicates no-op proxy writes, and disposes cleanly", () =>
+{
+    Assert(!EnvironmentWatcher.HasProxyChanged((true, "http://127.0.0.1:7897"), (true, "http://127.0.0.1:7897")));
+    Assert(EnvironmentWatcher.HasProxyChanged((true, "http://127.0.0.1:7897"), (false, "")));
+    Assert(EnvironmentWatcher.HasProxyChanged((false, ""), (true, "http://127.0.0.1:7897")));
+    Assert(EnvironmentWatcher.HasProxyChanged((true, "http://127.0.0.1:7897"), (true, "http://127.0.0.1:7890")));
+    using var watcher = new EnvironmentWatcher();
+    watcher.Start();
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"{total-failures}/{total} tests passed. Failures: {failures}");
 return failures == 0 ? 0 : 1;
 
@@ -568,7 +658,7 @@ sealed class FakeStore : IRuleStore
         Writes++;
         if (FailWrite) throw new IOException("write failure");
         foreach (var key in paths.Values)
-            foreach (var family in new[] { Families.V4, Families.V6 })
+            foreach (var family in new[] { Families.V4, Families.V6, Families.RecvV4, Families.RecvV6 })
                 if (!Read().For(key).HasFlag(family))
                     Items.Add(new((ulong)Items.Count+1,key,family));
     }

@@ -83,11 +83,12 @@ internal sealed partial class MainForm : Form
     private CheckBox _chkWhitelistModeQuick = null!;
     private CheckBox _chkSameRegionAsn = null!;
     private CheckBox _chkSameRegionAsnQuick = null!;
+    private CheckBox _chkConflictVpnWarn = null!;
 
     // ListViews & Full Log
-    private ListView _lvTargets = null!;
-    private ListView _lvWhitelist = null!;
-    private ListView _lvHistory = null!;
+    private ThemedListView _lvTargets = null!;
+    private ThemedListView _lvWhitelist = null!;
+    private ThemedListView _lvHistory = null!;
     private Label _lblHistoryStats = null!;
     private RichTextBox _rtbFullLog = null!;
 
@@ -145,12 +146,15 @@ internal sealed partial class MainForm : Form
         StartPosition = FormStartPosition.CenterScreen;
 
         var workArea = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1280, 720);
-        int defaultW = Math.Max(960, Math.Min(1160, (int)(workArea.Width * 0.88)));
-        int defaultH = Math.Max(640, Math.Min(780, (int)(workArea.Height * 0.88)));
-        int initW = _config.WindowWidth >= 820 ? Math.Min(_config.WindowWidth, workArea.Width) : defaultW;
-        int initH = _config.WindowHeight >= 560 ? Math.Min(_config.WindowHeight, workArea.Height) : defaultH;
+        double initDpi = Math.Max(1.0, DeviceDpi / 96.0);
+        int defaultW = Math.Clamp((int)Math.Round(1140 * initDpi), 960, (int)(workArea.Width * 0.90));
+        int defaultH = Math.Clamp((int)Math.Round(760 * initDpi), 660, (int)(workArea.Height * 0.90));
+        int minSavedW = (int)Math.Round(960 * initDpi);
+        int minSavedH = (int)Math.Round(640 * initDpi);
+        int initW = _config.WindowWidth >= minSavedW ? Math.Min(_config.WindowWidth, workArea.Width) : defaultW;
+        int initH = _config.WindowHeight >= minSavedH ? Math.Min(_config.WindowHeight, workArea.Height) : defaultH;
         Size = new Size(initW, initH);
-        MinimumSize = new Size(Math.Min(820, workArea.Width), Math.Min(540, workArea.Height));
+        MinimumSize = new Size(Math.Min((int)Math.Round(860 * initDpi), workArea.Width), Math.Min((int)Math.Round(580 * initDpi), workArea.Height));
 
         // Root draggable shell: [Left Sidebar] ↔ [Right Content Pages]
         _shellSplit = CreateStyledSplitter(Orientation.Vertical, splitterWidth: 6);
@@ -182,6 +186,7 @@ internal sealed partial class MainForm : Form
 
         Load += (_, _) =>
         {
+            ApplyDpiInitialWindowSize();
             ApplyTheme(_config.DarkMode);
             ApplyInitialSplitterPositions();
         };
@@ -458,7 +463,7 @@ internal sealed partial class MainForm : Form
         _ipSplitLeft.Panel2.Controls.Add(_ipSplitRight);
 
         // Action Bar Card (Restrained, harmonious button hierarchy!)
-        var actionCard = CreateRoundedCard(new Padding(14, 12, 14, 6));
+        var actionCard = CreateRoundedCard(new Padding(14, 10, 14, 6));
         actionCard.Dock = DockStyle.Fill;
         actionCard.AutoSize = true;
         actionCard.AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -466,7 +471,7 @@ internal sealed partial class MainForm : Form
 
         var actionFlow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
@@ -485,6 +490,14 @@ internal sealed partial class MainForm : Form
 
         actionFlow.Controls.AddRange([_btnRestore, _btnManualTrip, _btnGraceSwitch, _btnLockBaseline, _btnToggleMonitor, _btnCheckNow]);
         actionCard.Controls.Add(actionFlow);
+
+        void ReflowActionBar()
+        {
+            int w = Math.Max(220, topArea.ClientSize.Width - actionCard.Padding.Horizontal - 6);
+            actionFlow.MaximumSize = new Size(w, 0);
+        }
+        topArea.SizeChanged += (_, _) => ReflowActionBar();
+        page.VisibleChanged += (_, _) => { if (page.Visible) ReflowActionBar(); };
 
         topArea.Controls.Add(_ipSplitLeft, 0, 0);
         topArea.Controls.Add(actionCard, 0, 1);
@@ -552,9 +565,11 @@ internal sealed partial class MainForm : Form
         _lvTargets.Columns.Add("匹配数", 78);
         _lvTargets.Columns.Add("本次规则", 136);
         _lvTargets.Columns.Add("路径", 480);
+        _lvTargets.ConfigureColumnMins(190, 56, 68, 115, 280);
 
         card.Controls.Add(_lvTargets);
         card.Controls.Add(toolbar);
+        card.SizeChanged += (_, _) => toolbar.MaximumSize = new Size(Math.Max(200, card.ClientSize.Width - card.Padding.Horizontal - 4), 0);
         page.Controls.Add(card);
         page.Controls.Add(header);
         return page;
@@ -590,6 +605,14 @@ internal sealed partial class MainForm : Form
         modeCol.Controls.Add(_chkWhitelistModeQuick, 0, 0);
         modeCol.Controls.Add(_chkSameRegionAsnQuick, 0, 1);
         modeCard.Controls.Add(modeCol);
+        void ReflowWhitelistMode()
+        {
+            int w = Math.Max(200, modeCard.ClientSize.Width - modeCard.Padding.Horizontal - 8);
+            _chkWhitelistModeQuick.MaximumSize = new Size(w, 0);
+            _chkSameRegionAsnQuick.MaximumSize = new Size(w, 0);
+        }
+        modeCard.Resize += (_, _) => ReflowWhitelistMode();
+        page.VisibleChanged += (_, _) => { if (page.Visible) ReflowWhitelistMode(); };
 
         var spacer = new Panel { Dock = DockStyle.Top, Height = 12, BackColor = Color.Transparent };
 
@@ -618,9 +641,11 @@ internal sealed partial class MainForm : Form
         _lvWhitelist.Columns.Add("归属地 / 运营商", 260);
         _lvWhitelist.Columns.Add("备注", 240);
         _lvWhitelist.Columns.Add("添加时间", 160);
+        _lvWhitelist.ConfigureColumnMins(135, 210, 140, 145);
 
         card.Controls.Add(_lvWhitelist);
         card.Controls.Add(toolbar);
+        card.SizeChanged += (_, _) => toolbar.MaximumSize = new Size(Math.Max(200, card.ClientSize.Width - card.Padding.Horizontal - 4), 0);
 
         page.Controls.Add(card);
         page.Controls.Add(spacer);
@@ -667,15 +692,18 @@ internal sealed partial class MainForm : Form
         topBar.Controls.AddRange([_lblHistoryStats, btnExport, btnClear]);
 
         _lvHistory = CreateCleanListView(checkBoxes: false);
-        _lvHistory.Columns.Add("时间", 140);
-        _lvHistory.Columns.Add("事件", 92);
-        _lvHistory.Columns.Add("原 IP", 130);
-        _lvHistory.Columns.Add("当前 IP", 130);
-        _lvHistory.Columns.Add("归属地 / 运营商", 200);
-        _lvHistory.Columns.Add("详情", 260);
+        _lvHistory.Columns.Add("时间", 160);
+        _lvHistory.Columns.Add("事件", 130);
+        _lvHistory.Columns.Add("原 IP", 145);
+        _lvHistory.Columns.Add("当前 IP", 145);
+        _lvHistory.Columns.Add("归属地 / 运营商", 240);
+        _lvHistory.Columns.Add("详情", 280);
+        _lvHistory.ConfigureColumnMins(132, 108, 122, 122, 190, 220);
+        _lvHistory.DoubleClick += (_, _) => ShowSelectedHistoryDetail();
 
         card.Controls.Add(_lvHistory);
         card.Controls.Add(topBar);
+        card.SizeChanged += (_, _) => topBar.MaximumSize = new Size(Math.Max(200, card.ClientSize.Width - card.Padding.Horizontal - 4), 0);
         page.Controls.Add(card);
         page.Controls.Add(header);
         return page;
@@ -705,6 +733,9 @@ internal sealed partial class MainForm : Form
             Padding = new Padding(0, 0, 6, 12)
         };
         stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // Card A: Detection Parameters
         var cardA = CreateRoundedCard(new Padding(18, 14, 18, 14));
@@ -713,10 +744,18 @@ internal sealed partial class MainForm : Form
         cardA.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         cardA.Margin = new Padding(0, 0, 0, 12);
 
-        var colA = CreateVerticalStack();
+        var colA = CreateVerticalStack(3);
         colA.Controls.Add(CreateSectionTitle("探测与熔断阈值"), 0, 0);
 
-        var rowA1 = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Color.Transparent, Margin = new Padding(0, 8, 0, 6) };
+        var rowA1 = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 8, 0, 6)
+        };
         rowA1.Controls.Add(new Label { Text = "连续偏离超过", AutoSize = true, Margin = new Padding(0, 6, 6, 4) });
         _numMaxDeviations = new NumericUpDown { Minimum = 0, Maximum = 20, Value = _config.MaxAllowedDeviations, Width = 60, Margin = new Padding(0, 3, 6, 4) };
         rowA1.Controls.Add(_numMaxDeviations);
@@ -746,7 +785,7 @@ internal sealed partial class MainForm : Form
         cardB.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         cardB.Margin = new Padding(0, 0, 0, 12);
 
-        var colB = CreateVerticalStack();
+        var colB = CreateVerticalStack(8);
         colB.Controls.Add(CreateSectionTitle("防风控与智能待机策略"), 0, 0);
 
         _chkAutoStandby = new CheckBox
@@ -777,29 +816,35 @@ internal sealed partial class MainForm : Form
             Checked = _config.AllowSameCountryAsn,
             Margin = new Padding(0, 0, 0, 8)
         };
-
-        var rowRegion = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, BackColor = Color.Transparent, Margin = new Padding(0, 2, 0, 0) };
+        _chkConflictVpnWarn = new CheckBox
+        {
+            Text = "检测到校园/企业 VPN 活跃时立即复核出口并提醒（与 TUN 并存时高危预警）",
+            AutoSize = true,
+            Checked = _config.WarnOnConflictVpn,
+            Margin = new Padding(0, 0, 0, 8)
+        };
         _chkBlockedRegion = new CheckBox
         {
-            Text = "限制地区优先于白名单（两位地区代码）",
+            Text = "限制地区优先于白名单（下方填写两位地区代码，逗号分隔）",
             AutoSize = true,
             Checked = _config.InstantTripOnBlockedRegion,
-            Margin = new Padding(0, 5, 8, 4)
+            Margin = new Padding(0, 0, 0, 6)
         };
         _txtBlockedCodes = new TextBox
         {
             Text = _config.BlockedCountryCodes,
-            Width = 300,
+            Width = 360,
             Font = new Font("Consolas", 9.5f),
-            Margin = new Padding(0, 2, 0, 4)
+            Margin = new Padding(24, 0, 0, 4)
         };
-        rowRegion.Controls.AddRange([_chkBlockedRegion, _txtBlockedCodes]);
 
         colB.Controls.Add(_chkAutoStandby, 0, 1);
         colB.Controls.Add(_chkInstantBareTrip, 0, 2);
         colB.Controls.Add(_chkWhitelistMode, 0, 3);
         colB.Controls.Add(_chkSameRegionAsn, 0, 4);
-        colB.Controls.Add(rowRegion, 0, 5);
+        colB.Controls.Add(_chkConflictVpnWarn, 0, 5);
+        colB.Controls.Add(_chkBlockedRegion, 0, 6);
+        colB.Controls.Add(_txtBlockedCodes, 0, 7);
         cardB.Controls.Add(colB);
 
         // Card C: System & Startup
@@ -809,7 +854,7 @@ internal sealed partial class MainForm : Form
         cardC.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         cardC.Margin = new Padding(0);
 
-        var colC = CreateVerticalStack();
+        var colC = CreateVerticalStack(3);
         colC.Controls.Add(CreateSectionTitle("系统与启动行为"), 0, 0);
         _chkAutoStart = new CheckBox
         {
@@ -833,6 +878,19 @@ internal sealed partial class MainForm : Form
         stack.Controls.Add(cardC, 0, 2);
         scroll.Controls.Add(stack);
 
+        void ReflowSettings()
+        {
+            int scrollW = scroll.ClientSize.Width;
+            if (scrollW <= 100) return;
+            int innerW = Math.Max(200, scrollW - SystemInformation.VerticalScrollBarWidth - 54);
+            rowA1.MaximumSize = new Size(innerW, 0);
+            foreach (var cb in new[] { _chkCountNetErr, _chkAutoStandby, _chkInstantBareTrip, _chkWhitelistMode, _chkSameRegionAsn, _chkConflictVpnWarn, _chkBlockedRegion, _chkAutoStart, _chkMinimizeTray })
+                cb.MaximumSize = new Size(innerW, 0);
+            _txtBlockedCodes.Width = Math.Clamp(innerW - 28, 180, 420);
+        }
+        scroll.SizeChanged += (_, _) => ReflowSettings();
+        page.VisibleChanged += (_, _) => { if (page.Visible) ReflowSettings(); };
+
         page.Controls.Add(scroll);
         page.Controls.Add(header);
         return page;
@@ -843,7 +901,23 @@ internal sealed partial class MainForm : Form
         var page = new Panel { BackColor = Color.Transparent };
         var header = CreatePageHeader("实时运行日志", "完整记录每次代理状态切换、IP 探测告警与 WFP 熔断/恢复详情");
 
-        var card = CreateRoundedCard(new Padding(14, 14, 14, 14));
+        var card = CreateRoundedCard(new Padding(14, 12, 14, 14));
+        var toolbar = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            BackColor = Color.Transparent,
+            Padding = new Padding(0, 0, 0, 8)
+        };
+        var btnOpenDataDir = CreateModernButton("打开配置 / 日志目录", ButtonVariant.Secondary);
+        var btnClearLog = CreateModernButton("清空当前视图", ButtonVariant.Secondary);
+        btnOpenDataDir.Click += (_, _) => OpenConfigDirectory();
+        btnClearLog.Click += (_, _) => { _rtbFullLog.Clear(); _rtbMiniLog.Clear(); };
+        toolbar.Controls.AddRange([btnOpenDataDir, btnClearLog]);
+
         _rtbFullLog = new RichTextBox
         {
             Dock = DockStyle.Fill,
@@ -854,9 +928,29 @@ internal sealed partial class MainForm : Form
             BorderStyle = BorderStyle.None
         };
         card.Controls.Add(_rtbFullLog);
+        card.Controls.Add(toolbar);
+        card.SizeChanged += (_, _) => toolbar.MaximumSize = new Size(Math.Max(200, card.ClientSize.Width - card.Padding.Horizontal - 4), 0);
         page.Controls.Add(card);
         page.Controls.Add(header);
         return page;
+    }
+
+    private void OpenConfigDirectory()
+    {
+        try
+        {
+            Directory.CreateDirectory(AppConfig.ConfigDirectory);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"\"{AppConfig.ConfigDirectory}\"",
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"无法打开目录：{ex.Message}", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private void SwitchPage(int index)
@@ -922,14 +1016,20 @@ internal sealed partial class MainForm : Form
             Tag = "header-title",
             Margin = new Padding(0, 0, 0, 3)
         }, 0, 0);
-        host.Controls.Add(new Label
+        var subLabel = new Label
         {
             Text = subtitle,
             Font = new Font("Microsoft YaHei UI", 8.8f),
             AutoSize = true,
             Tag = "header-sub",
             Margin = new Padding(0)
-        }, 0, 1);
+        };
+        host.Controls.Add(subLabel, 0, 1);
+        host.Resize += (_, _) =>
+        {
+            int w = Math.Max(180, host.ClientSize.Width - 6);
+            subLabel.MaximumSize = new Size(w, 0);
+        };
         return host;
     }
 
@@ -951,7 +1051,7 @@ internal sealed partial class MainForm : Form
         Margin = new Padding(0, 0, 0, 4)
     };
 
-    private static TableLayoutPanel CreateVerticalStack()
+    private static TableLayoutPanel CreateVerticalStack(int rows = 7)
     {
         var t = new TableLayoutPanel
         {
@@ -959,25 +1059,25 @@ internal sealed partial class MainForm : Form
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 6,
+            RowCount = rows,
             BackColor = Color.Transparent,
             Margin = new Padding(0),
             Padding = new Padding(0)
         };
         t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < rows; i++)
             t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         return t;
     }
 
-    private static ThemedListView CreateCleanListView(bool checkBoxes)
+    private ThemedListView CreateCleanListView(bool checkBoxes)
     {
         var lv = new ThemedListView
         {
             CheckBoxes = checkBoxes
         };
-        // Generous row height via transparent 1x30 ImageList spacer
-        var spacer = new ImageList { ImageSize = new Size(1, 30) };
+        int rowHeight = (int)Math.Round(28 * Math.Max(1.0, DeviceDpi / 96.0));
+        var spacer = new ImageList { ImageSize = new Size(1, Math.Max(28, rowHeight)) };
         lv.SmallImageList = spacer;
         return lv;
     }
@@ -1019,20 +1119,52 @@ internal sealed partial class MainForm : Form
         return sc;
     }
 
+    private void ApplyDpiInitialWindowSize()
+    {
+        var workArea = Screen.FromControl(this).WorkingArea;
+        double dpi = Math.Max(1.0, DeviceDpi / 96.0);
+        int defaultW = Math.Clamp((int)Math.Round(1140 * dpi), 960, (int)(workArea.Width * 0.90));
+        int defaultH = Math.Clamp((int)Math.Round(760 * dpi), 660, (int)(workArea.Height * 0.90));
+        int minSavedW = (int)Math.Round(960 * dpi);
+        int minSavedH = (int)Math.Round(640 * dpi);
+        MinimumSize = new Size(Math.Min((int)Math.Round(860 * dpi), workArea.Width), Math.Min((int)Math.Round(580 * dpi), workArea.Height));
+
+        bool hasValidSaved = _config.WindowWidth >= minSavedW && _config.WindowHeight >= minSavedH;
+        int targetW = hasValidSaved ? Math.Min(_config.WindowWidth, workArea.Width) : defaultW;
+        int targetH = hasValidSaved ? Math.Min(_config.WindowHeight, workArea.Height) : defaultH;
+        if (Size.Width != targetW || Size.Height != targetH)
+        {
+            Size = new Size(targetW, targetH);
+            CenterToScreen();
+        }
+        if (!hasValidSaved)
+        {
+            _config.OuterSplitterDistance = 0;
+            _config.TopSplitterDistance = 0;
+            _config.IpLeftSplitterDistance = 0;
+            _config.IpRightSplitterDistance = 0;
+        }
+    }
+
     private void ApplyInitialSplitterPositions()
     {
         try
         {
             double dpiScale = Math.Max(1.0, DeviceDpi / 96.0);
-            int defaultSideW = (int)(200 * dpiScale);
-            int minSideW = (int)(175 * dpiScale);
-            ConfigureSplitterSafe(_shellSplit, minSideW, 520, defaultSideW, _config.OuterSplitterDistance);
+            int S(int px) => (int)Math.Round(px * dpiScale);
 
-            int desiredDashTop = Math.Max(205, (int)(_dashSplit.Height * 0.48));
-            ConfigureSplitterSafe(_dashSplit, 180, 120, desiredDashTop, _config.TopSplitterDistance);
+            int defaultSideW = S(205);
+            int minSideW = S(180);
+            ConfigureSplitterSafe(_shellSplit, minSideW, S(540), defaultSideW, _config.OuterSplitterDistance);
 
-            ConfigureSplitterSafe(_ipSplitLeft, 180, 260, (int)(_ipSplitLeft.Width * 0.37), _config.IpLeftSplitterDistance);
-            ConfigureSplitterSafe(_ipSplitRight, 180, 130, (int)(_ipSplitRight.Width * 0.60), _config.IpRightSplitterDistance);
+            int minDashTop = S(255);
+            int desiredDashTop = Math.Max(S(290), (int)(_dashSplit.Height * 0.56));
+            int savedDashTop = _config.TopSplitterDistance >= minDashTop ? _config.TopSplitterDistance : 0;
+            ConfigureSplitterSafe(_dashSplit, minDashTop, S(120), desiredDashTop, savedDashTop);
+
+            // 3 IP cards: 36% Current IP | 42% Whitelist+ASN | 22% Deviation
+            ConfigureSplitterSafe(_ipSplitLeft, S(200), S(320), (int)(_ipSplitLeft.Width * 0.36), _config.IpLeftSplitterDistance);
+            ConfigureSplitterSafe(_ipSplitRight, S(210), S(140), (int)(_ipSplitRight.Width * 0.66), _config.IpRightSplitterDistance);
             _layoutInitialized = true;
         }
         catch
@@ -1098,12 +1230,16 @@ internal sealed partial class MainForm : Form
             WindowState = FormWindowState.Normal;
 
         var workArea = Screen.FromControl(this).WorkingArea;
-        int defaultW = Math.Max(960, Math.Min(1160, (int)(workArea.Width * 0.88)));
-        int defaultH = Math.Max(640, Math.Min(780, (int)(workArea.Height * 0.88)));
+        double dpi = Math.Max(1.0, DeviceDpi / 96.0);
+        int defaultW = Math.Clamp((int)Math.Round(1140 * dpi), 960, (int)(workArea.Width * 0.90));
+        int defaultH = Math.Clamp((int)Math.Round(760 * dpi), 660, (int)(workArea.Height * 0.90));
         Size = new Size(defaultW, defaultH);
         CenterToScreen();
         PerformLayout();
         ApplyInitialSplitterPositions();
+        _lvTargets.AutoFitColumns(force: true);
+        _lvWhitelist.AutoFitColumns(force: true);
+        _lvHistory.AutoFitColumns(force: true);
         AppendLog("已重置窗口大小与所有区块默认布局。", Color.LightSkyBlue);
     }
 
@@ -1412,6 +1548,12 @@ internal sealed partial class MainForm : Form
         _chkWhitelistModeQuick.CheckedChanged += (_, _) => SyncWhitelistToggle(_chkWhitelistModeQuick.Checked);
         _chkSameRegionAsn.CheckedChanged += (_, _) => SyncSameRegionAsnToggle(_chkSameRegionAsn.Checked);
         _chkSameRegionAsnQuick.CheckedChanged += (_, _) => SyncSameRegionAsnToggle(_chkSameRegionAsnQuick.Checked);
+        _chkConflictVpnWarn.CheckedChanged += (_, _) =>
+        {
+            _config.WarnOnConflictVpn = _chkConflictVpnWarn.Checked;
+            SaveConfig();
+            UpdateAllVisualStates();
+        };
         _chkAutoStart.CheckedChanged += (_, _) => { if (!_suppressAutoStartEvent) Run(() => AutoStartAsync(true)); };
 
         _lvTargets.ItemChecked += (_, e) =>
@@ -1425,6 +1567,7 @@ internal sealed partial class MainForm : Form
         };
         _monitor.ProbeCompleted += OnProbeCompletedUi;
         _monitor.TripTriggered += request => Run(() => TripAsync(request));
+        _monitor.ConflictVpnChanged += OnConflictVpnChangedUi;
         _monitor.Changed += () => { RefreshWhitelistView(); RefreshHistoryView(); UpdateAllVisualStates(); };
         _monitor.Notice += message =>
         {
@@ -1556,6 +1699,20 @@ internal sealed partial class MainForm : Form
             _lvWhitelist.Items.Add(item);
         }
         _lvWhitelist.EndUpdate();
+        _lvWhitelist.AutoFitColumns();
+    }
+
+    private void ShowSelectedHistoryDetail()
+    {
+        if (_lvHistory.SelectedItems.Count == 0 || _lvHistory.SelectedItems[0].Tag is not IpHistoryEntry e) return;
+        string msg = $"时间：{e.Timestamp:yyyy-MM-dd HH:mm:ss}\n" +
+                     $"事件：{e.EventType}\n" +
+                     $"原 IP：{(string.IsNullOrWhiteSpace(e.PreviousIp) ? "无" : e.PreviousIp)}\n" +
+                     $"当前 IP：{(string.IsNullOrWhiteSpace(e.CurrentIp) ? "无" : e.CurrentIp)}\n" +
+                     $"归属地：{(string.IsNullOrWhiteSpace(e.GeoLabel) ? "未知" : e.GeoLabel)}\n" +
+                     $"通道：{(string.IsNullOrWhiteSpace(e.ProxyChannel) ? "未知" : e.ProxyChannel)}\n\n" +
+                     $"详情：\n{(string.IsNullOrWhiteSpace(e.Detail) ? "无" : e.Detail)}";
+        MessageBox.Show(this, msg, "跳变历史详情", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void RefreshHistoryView()
@@ -1571,7 +1728,11 @@ internal sealed partial class MainForm : Form
 
         foreach (var e in entries.Take(300))
         {
-            var item = new ListViewItem(e.Timestamp.ToString("MM-dd HH:mm:ss"));
+            var item = new ListViewItem(e.Timestamp.ToString("MM-dd HH:mm:ss"))
+            {
+                Tag = e,
+                ToolTipText = $"{e.Timestamp:yyyy-MM-dd HH:mm:ss} · {e.EventType}\n{e.PreviousIp} → {e.CurrentIp}\n{e.GeoLabel}\n{e.Detail}"
+            };
             item.SubItems.Add(e.EventType);
             item.SubItems.Add(e.PreviousIp);
             item.SubItems.Add(e.CurrentIp);
@@ -1588,6 +1749,7 @@ internal sealed partial class MainForm : Form
             _lvHistory.Items.Add(item);
         }
         _lvHistory.EndUpdate();
+        _lvHistory.AutoFitColumns();
     }
 
     private void RemoveSelectedWhitelist()
@@ -1624,14 +1786,78 @@ internal sealed partial class MainForm : Form
 
     private string? PromptText(string title, string label, string defaultValue)
     {
-        using var f = new Form { Text = title, Size = new Size(440, 170), StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false };
-        var lbl = new Label { Text = label, Location = new Point(14, 14), AutoEllipsis = true, Width = 400, Height = 24 };
-        var txt = new TextBox { Text = defaultValue, Location = new Point(14, 42), Width = 394 };
-        var ok = new Button { Text = "确定", DialogResult = DialogResult.OK, Location = new Point(236, 84), Width = 80, Height = 30 };
-        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Location = new Point(326, 84), Width = 80, Height = 30 };
+        using var f = new Form
+        {
+            Text = title,
+            Font = Font,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = _palette.CardBg,
+            ForeColor = _palette.TextPrimary,
+            Padding = new Padding(18)
+        };
+        var layout = new TableLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3,
+            BackColor = _palette.CardBg
+        };
+        var lbl = new Label { Text = label, AutoSize = true, MaximumSize = new Size(440, 0), ForeColor = _palette.TextPrimary, Margin = new Padding(0, 0, 0, 8) };
+        var txt = new TextBox
+        {
+            Text = defaultValue,
+            Width = 420,
+            BackColor = _palette.InputBg,
+            ForeColor = _palette.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle,
+            Margin = new Padding(0, 0, 0, 14)
+        };
+        var btnRow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            FlowDirection = FlowDirection.RightToLeft,
+            Dock = DockStyle.Fill,
+            BackColor = _palette.CardBg,
+            Margin = new Padding(0)
+        };
+        var cancel = new Button
+        {
+            Text = "取消",
+            DialogResult = DialogResult.Cancel,
+            AutoSize = true,
+            Padding = new Padding(12, 5, 12, 5),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = _palette.SubtleBg,
+            ForeColor = _palette.TextPrimary
+        };
+        cancel.FlatAppearance.BorderSize = 0;
+        var ok = new Button
+        {
+            Text = "确定",
+            DialogResult = DialogResult.OK,
+            AutoSize = true,
+            Padding = new Padding(12, 5, 12, 5),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = _palette.Accent,
+            ForeColor = Color.White,
+            Margin = new Padding(0, 0, 8, 0)
+        };
+        ok.FlatAppearance.BorderSize = 0;
+        btnRow.Controls.Add(cancel);
+        btnRow.Controls.Add(ok);
+        layout.Controls.Add(lbl, 0, 0);
+        layout.Controls.Add(txt, 0, 1);
+        layout.Controls.Add(btnRow, 0, 2);
         f.AcceptButton = ok;
         f.CancelButton = cancel;
-        f.Controls.AddRange([lbl, txt, ok, cancel]);
+        f.Controls.Add(layout);
         return f.ShowDialog(this) == DialogResult.OK ? txt.Text : null;
     }
 
@@ -1689,10 +1915,41 @@ internal sealed partial class MainForm : Form
             return;
         }
 
-        using var picker = new Form { Text = "选择要加入熔断保护的软件", Size = new Size(520, 320), StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false };
-        var clb = new CheckedListBox { Dock = DockStyle.Fill, CheckOnClick = true };
+        using var picker = new Form
+        {
+            Text = "选择要加入熔断保护的软件",
+            Font = Font,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(560, 340),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _palette.CardBg,
+            ForeColor = _palette.TextPrimary,
+            Padding = new Padding(14)
+        };
+        var clb = new CheckedListBox
+        {
+            Dock = DockStyle.Fill,
+            CheckOnClick = true,
+            BackColor = _palette.InputBg,
+            ForeColor = _palette.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
         foreach (var item in available) clb.Items.Add($"{item.Name}  —  {item.Path}", false);
-        var btnOk = new Button { Text = "添加所选", Dock = DockStyle.Bottom, Height = 36, DialogResult = DialogResult.OK };
+        var btnOk = new Button
+        {
+            Text = "添加所选",
+            Dock = DockStyle.Bottom,
+            Height = 38,
+            DialogResult = DialogResult.OK,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = _palette.Accent,
+            ForeColor = Color.White,
+            Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold)
+        };
+        btnOk.FlatAppearance.BorderSize = 0;
         picker.Controls.AddRange([clb, btnOk]);
 
         if (picker.ShowDialog(this) != DialogResult.OK) return;

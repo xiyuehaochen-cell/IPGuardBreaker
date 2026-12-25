@@ -415,6 +415,9 @@ public sealed class StatusBadge : Control
 public sealed class ThemedListView : ListView
 {
     private ThemePalette _palette = ThemePalette.Light;
+    private bool _autoSizing;
+    private bool _userResizedColumns;
+    private int[] _minColWidths = [];
 
     public ThemedListView()
     {
@@ -426,6 +429,13 @@ public sealed class ThemedListView : ListView
         GridLines = false;
         BorderStyle = BorderStyle.None;
         HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        ShowItemToolTips = true;
+    }
+
+    public void ConfigureColumnMins(params int[] minLogicalWidths)
+    {
+        _minColWidths = minLogicalWidths;
+        _userResizedColumns = false;
     }
 
     public void ApplyPalette(ThemePalette p)
@@ -441,23 +451,106 @@ public sealed class ThemedListView : ListView
     {
         base.OnHandleCreated(e);
         ApplyNativeTheme();
+        BeginInvoke(() =>
+        {
+            if (!IsDisposed && IsHandleCreated)
+                AutoFitColumns();
+        });
+    }
+
+    protected override void OnColumnWidthChanged(ColumnWidthChangedEventArgs e)
+    {
+        base.OnColumnWidthChanged(e);
+        if (!_autoSizing && IsHandleCreated && Visible && (Control.MouseButtons & MouseButtons.Left) != 0)
+            _userResizedColumns = true;
     }
 
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        FitLastColumn();
+        if (_autoSizing || !IsHandleCreated || IsDisposed) return;
+        if (_userResizedColumns)
+            FitLastColumn();
+        else
+            AutoFitColumns();
+    }
+
+    public void AutoFitColumns(bool force = false)
+    {
+        if (_autoSizing || IsDisposed || Columns.Count == 0 || (!force && _userResizedColumns)) return;
+        if (force) _userResizedColumns = false;
+        if (!IsHandleCreated) return;
+        var currentFont = Font ?? Control.DefaultFont;
+        double dpi = Math.Max(1.0, DeviceDpi / 96.0);
+        int S(int px) => (int)Math.Round(px * dpi);
+
+        _autoSizing = true;
+        try
+        {
+            using var headerFont = new Font(currentFont.FontFamily, 8.6f, FontStyle.Bold);
+            int padCell = S(18);
+            int padCheck = CheckBoxes ? S(24) : 0;
+            int totalUsed = 0;
+
+            for (int c = 0; c < Columns.Count; c++)
+            {
+                int minW = c < _minColWidths.Length ? S(_minColWidths[c]) : S(80);
+                int maxAuto = c == Columns.Count - 1 ? S(520) : S(340);
+
+                int best = Math.Max(minW,
+                    TextRenderer.MeasureText(Columns[c].Text ?? "", headerFont, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width + padCell + S(8));
+
+                int extraLeft = c == 0 ? padCheck : 0;
+                int sampleCount = Math.Min(Items.Count, 120);
+                for (int i = 0; i < sampleCount; i++)
+                {
+                    var item = Items[i];
+                    if (item == null || c >= item.SubItems.Count) continue;
+                    var txt = item.SubItems[c]?.Text;
+                    if (string.IsNullOrEmpty(txt)) continue;
+                    int w = TextRenderer.MeasureText(txt, currentFont, Size.Empty, TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width + padCell + extraLeft + S(4);
+                    if (w > best) best = w;
+                }
+
+                int chosen = Math.Min(best, maxAuto);
+                if (c < Columns.Count - 1)
+                {
+                    if (Columns[c].Width != chosen)
+                        Columns[c].Width = chosen;
+                    totalUsed += chosen;
+                }
+                else
+                {
+                    int avail = ClientSize.Width > 40 ? ClientSize.Width - totalUsed - 4 : chosen;
+                    int lastW = Math.Max(chosen, avail);
+                    if (Columns[c].Width != lastW)
+                        Columns[c].Width = lastW;
+                }
+            }
+        }
+        finally
+        {
+            _autoSizing = false;
+        }
     }
 
     public void FitLastColumn()
     {
-        if (Columns.Count == 0 || ClientSize.Width <= 40) return;
-        int used = 0;
-        for (int i = 0; i < Columns.Count - 1; i++)
-            used += Columns[i].Width;
-        int remain = ClientSize.Width - used - 2;
-        if (remain > 80)
-            Columns[^1].Width = remain;
+        if (_autoSizing || IsDisposed || !IsHandleCreated || Columns.Count == 0 || ClientSize.Width <= 40) return;
+        _autoSizing = true;
+        try
+        {
+            int used = 0;
+            for (int i = 0; i < Columns.Count - 1; i++)
+                used += Columns[i].Width;
+            int remain = ClientSize.Width - used - 4;
+            if (remain > Columns[^1].Width && remain > 80)
+                Columns[^1].Width = remain;
+        }
+        finally
+        {
+            _autoSizing = false;
+        }
     }
 
     private void ApplyNativeTheme()
@@ -517,11 +610,12 @@ public sealed class ThemedListView : ListView
         using (var line = new Pen(GraphicsEx.BlendOpaque(_palette.CardBorder, _palette.CardBg, 0.55f), 1f))
             g.DrawLine(line, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
 
-        int textOffsetX = 8;
+        double dpi = Math.Max(1.0, DeviceDpi / 96.0);
+        int textOffsetX = (int)Math.Round(8 * dpi);
         if (CheckBoxes && e.ColumnIndex == 0)
         {
-            int boxSize = 15;
-            int bx = e.Bounds.X + 8;
+            int boxSize = (int)Math.Round(15 * dpi);
+            int bx = e.Bounds.X + (int)Math.Round(8 * dpi);
             int by = e.Bounds.Y + (e.Bounds.Height - boxSize) / 2;
             var boxRect = new Rectangle(bx, by, boxSize, boxSize);
             using var boxPath = GraphicsEx.CreateRoundedRect(boxRect, 3);
@@ -530,11 +624,11 @@ public sealed class ThemedListView : ListView
             {
                 using var fill = new SolidBrush(_palette.Accent);
                 g.FillPath(fill, boxPath);
-                using var checkPen = new Pen(Color.White, 2f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                using var checkPen = new Pen(Color.White, (float)(2.0 * dpi)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
                 g.DrawLines(checkPen, [
-                    new Point(bx + 3, by + 8),
-                    new Point(bx + 6, by + 11),
-                    new Point(bx + 12, by + 4)
+                    new Point(bx + (int)Math.Round(3 * dpi), by + (int)Math.Round(8 * dpi)),
+                    new Point(bx + (int)Math.Round(6 * dpi), by + (int)Math.Round(11 * dpi)),
+                    new Point(bx + (int)Math.Round(12 * dpi), by + (int)Math.Round(4 * dpi))
                 ]);
             }
             else
@@ -544,7 +638,7 @@ public sealed class ThemedListView : ListView
                 g.FillPath(fill, boxPath);
                 g.DrawPath(pen, boxPath);
             }
-            textOffsetX = 30;
+            textOffsetX = (int)Math.Round(30 * dpi);
         }
 
         Color fg = selected

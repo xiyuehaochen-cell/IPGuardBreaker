@@ -11,7 +11,7 @@ internal static class Diagnostics
         public string Resolve(string path) => path;
         public void AddMissing(IReadOnlyDictionary<string, string> paths, string reason)
         {
-            foreach (var key in paths.Values) _rules.Add(new(1, key, Families.Both));
+            foreach (var key in paths.Values) _rules.Add(new(1, key, Families.All));
         }
         public int UnblockAll() { int n = _rules.Count; _rules.Clear(); return n; }
     }

@@ -91,6 +91,7 @@ internal sealed partial class MainForm
             }
         }
         finally { _lvTargets.EndUpdate(); _suppressListCheckEvent = false; }
+        _lvTargets.AutoFitColumns();
     }
 
     private void HandleGraceButtonClick()

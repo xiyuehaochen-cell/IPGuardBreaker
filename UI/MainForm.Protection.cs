@@ -6,6 +6,7 @@ namespace IPGuardBreaker.UI;
 internal sealed partial class MainForm
 {
     private readonly NetworkProbe _network = new();
+    private readonly EnvironmentWatcher _envWatcher = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly SemaphoreSlim _rules = new(1, 1);
     private TargetIndex _index = TargetIndex.Empty;
@@ -46,6 +47,7 @@ internal sealed partial class MainForm
         _allowRealExit = true;
         _antiUpdateTimer.Stop();
         _uiTickTimer.Stop();
+        _envWatcher.Dispose();
         _activeAlertForm?.Close();
         _shutdown.Cancel();
         Enabled = false;
@@ -100,7 +102,7 @@ internal sealed partial class MainForm
         {
             var proxy = ProxyStateDetector.DetectProxyStatus();
             var apps = proxy.IsAnyProxyActive ? [] : ProxyStateDetector.FindRunningActiveProtectedApps(paths).ToArray();
-            return new LocalStatus(proxy.IsAnyProxyActive, proxy.SummaryLabel, apps);
+            return new LocalStatus(proxy.IsAnyProxyActive, proxy.SummaryLabel, apps, proxy.TunActive, proxy.ActiveConflictVpns);
         }, ct);
     }
 
@@ -131,10 +133,46 @@ internal sealed partial class MainForm
             if (!_inspection.Known) ReportWarnings();
             if (_closing) return;
             _ready = true;
+            _envWatcher.EnvironmentChanged += OnEnvironmentChanged;
+            _envWatcher.Start();
             _monitor.Start();
             Run(() => AutoStartAsync(false));
         }
         finally { _rules.Release(); }
+    }
+
+    private const int WM_POWERBROADCAST = 0x0218;
+    private const int PBT_APMRESUMESUSPEND = 0x0007;
+    private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_POWERBROADCAST)
+        {
+            int evt = m.WParam.ToInt32();
+            if (evt == PBT_APMRESUMESUSPEND || evt == PBT_APMRESUMEAUTOMATIC)
+                OnEnvironmentChanged("系统休眠唤醒");
+        }
+        base.WndProc(ref m);
+    }
+
+    private void OnEnvironmentChanged(string reason)
+    {
+        if (_closing || IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (_closing || IsDisposed) return;
+                if (_monitor.IsRunning && !_isTripped && !_monitor.IsInGracePeriod)
+                {
+                    if (!_monitor.IsStandingBy || reason != "网卡或路由变化")
+                        AppendLog($"感知到{reason}，立即复核代理与出口状态。", Color.LightSkyBlue);
+                    _monitor.WakeNow();
+                }
+            });
+        }
+        catch { }
     }
 
     private async Task ScanAsync()

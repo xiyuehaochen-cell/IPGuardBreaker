@@ -60,6 +60,7 @@ public sealed class AppConfig
     public string BlockedCountryCodes { get; set; } = "CN,HK,MO,RU,IR,KP,BY,CU,SY";
     public bool UseWhitelistMode { get; set; } = false;
     public bool AllowSameCountryAsn { get; set; } = false;
+    public bool WarnOnConflictVpn { get; set; } = true;
     public bool MinimizeToTrayOnClose { get; set; } = true;
     public bool DarkMode { get; set; } = false;
 
@@ -282,6 +283,7 @@ public sealed class AppConfig
             BlockedCountryCodes = "CN,HK,MO,RU,IR,KP,BY,CU,SY",
             UseWhitelistMode = false,
             AllowSameCountryAsn = false,
+            WarnOnConflictVpn = true,
             MinimizeToTrayOnClose = true,
             Targets = targets,
             Whitelist = new List<WhitelistIpEntry>()

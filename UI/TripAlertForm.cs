@@ -98,6 +98,14 @@ public sealed class TripAlertForm : Form
         };
         body.Controls.Add(lblReason, 0, 0);
         body.Controls.Add(lblDetail, 0, 1);
+        void ReflowBody()
+        {
+            int w = Math.Max(260, body.ClientSize.Width - body.Padding.Horizontal - 12);
+            lblReason.MaximumSize = new Size(w, 0);
+            lblDetail.MaximumSize = new Size(w, 0);
+        }
+        body.SizeChanged += (_, _) => ReflowBody();
+        Load += (_, _) => ReflowBody();
 
         var footer = new FlowLayoutPanel
         {

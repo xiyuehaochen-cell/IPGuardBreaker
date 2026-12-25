@@ -2,7 +2,15 @@ using IPGuardBreaker.Models;
 
 namespace IPGuardBreaker.Core;
 
-[Flags] internal enum Families { None = 0, V4 = 1, V6 = 2, Both = V4 | V6 }
+[Flags] internal enum Families
+{
+    None = 0,
+    V4 = 1,
+    V6 = 2,
+    RecvV4 = 4,
+    RecvV6 = 8,
+    All = V4 | V6 | RecvV4 | RecvV6
+}
 internal record Rule(ulong Id, string Key, Families Family);
 internal sealed record RuleState(IReadOnlyList<Rule> Rules)
 {
@@ -56,7 +64,7 @@ internal sealed class Protection(IRuleStore store)
             foreach (var (path, key) in keys)
             {
                 Families flags = current.For(key);
-                if (flags == Families.Both) verified.Add(path);
+                if (flags == Families.All) verified.Add(path);
                 else messages.Add($"{path} · 未核验 {Missing(flags)} 规则");
             }
             if (current.Active < current.Rules.Count)
@@ -76,10 +84,15 @@ internal sealed class Protection(IRuleStore store)
         return (removed, store.Read());
     }
 
-    private static string Missing(Families flags) => flags switch
+    private static string Missing(Families flags)
     {
-        Families.V4 => "IPv6", Families.V6 => "IPv4", _ => "IPv4、IPv6"
-    };
+        var missing = new List<string>(4);
+        if (!flags.HasFlag(Families.V4)) missing.Add("IPv4出站");
+        if (!flags.HasFlag(Families.V6)) missing.Add("IPv6出站");
+        if (!flags.HasFlag(Families.RecvV4)) missing.Add("IPv4入站");
+        if (!flags.HasFlag(Families.RecvV6)) missing.Add("IPv6入站");
+        return string.Join("、", missing);
+    }
 }
 
 internal static class TripPolicy

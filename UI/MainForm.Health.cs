@@ -23,15 +23,47 @@ internal sealed partial class MainForm
         UpdateAllVisualStates();
     }
 
+    private void OnConflictVpnChangedUi(string[] vpns, bool tunAndConflict)
+    {
+        if (_closing) return;
+        if (vpns.Length == 0)
+        {
+            AppendLog("校园/企业 VPN 虚拟网卡已断开。", Color.LightSkyBlue);
+            AppConfig.AppendAuditLog("校园/企业 VPN 已断开。");
+        }
+        else
+        {
+            string names = string.Join("、", vpns);
+            if (tunAndConflict)
+            {
+                string msg = $"检测到 Clash TUN 与校园/企业 VPN ({names}) 同时活跃，极易发生路由劫持或 AI 流量泄露，建议关闭 TUN 改用纯系统代理！";
+                AppendLog(msg, Color.Tomato);
+                AppConfig.AppendAuditLog("[VPN冲突] " + msg);
+                Notify("TUN 与校园/企业 VPN 冲突", msg, ToolTipIcon.Error);
+            }
+            else
+            {
+                string msg = $"检测到校园/企业 VPN ({names}) 已连线，正在立刻复核代理出口。请确认系统代理未被覆盖，且勿开启 TUN。";
+                AppendLog(msg, Color.Gold);
+                AppConfig.AppendAuditLog("[VPN感知] " + msg);
+                Notify("检测到校园/企业 VPN 活跃", msg, ToolTipIcon.Warning);
+            }
+        }
+        UpdateAllVisualStates();
+    }
+
     private void ShowDetails()
     {
         var probe = _monitor.LastSuccess;
         var geo = probe?.GeoInfo;
         string verified = _inspection.Known ? (_isTripped ? _inspection.Summary : "未检测到本程序的拦截规则") : "未核验";
         string lookup = string.IsNullOrEmpty(geo?.Source) ? "待确认" : $"{geo.Source} · {geo.CachedAt:MM-dd HH:mm:ss}";
+        string vpnLine = _monitor.ActiveConflictVpns.Length > 0
+            ? $"\n冲突 VPN　{string.Join("、", _monitor.ActiveConflictVpns)}" + (_monitor.HasTunAndConflictVpn ? "（警告：与 TUN 并存！）" : "（请保持纯系统代理）")
+            : "\n冲突 VPN　未检测到活跃校园/企业 VPN";
         string msg = $"{_health.Text}\n\n最近成功　{probe?.IpAddress ?? "无"}　{probe?.CheckedAt:MM-dd HH:mm:ss}\n" +
-            $"本轮耗时　{_monitor.LastDuration.TotalSeconds:0.00} 秒\n归属地来源　{lookup}\n系统规则　{verified}\n" +
-            "显示本工具的网络探测结果。既有 IPv6 和 UDP 会话未核验。";
+            $"本轮耗时　{_monitor.LastDuration.TotalSeconds:0.00} 秒\n归属地来源　{lookup}\n系统规则　{verified}{vpnLine}\n" +
+            "熔断已覆盖 IPv4/IPv6 出站连接与入站响应四层规则。已有 IPv6 和 UDP 会话未核验。";
         if (_isTripped) msg += $"\n触发原因　{_config.LastTripReason ?? "见日志"}";
         if (_inspection.Warnings.Count > 0) msg += "\n" + string.Join("\n", _inspection.Warnings.Take(3));
         if (_saveError != null) msg += "\n配置未保存　" + _saveError;
@@ -57,10 +89,11 @@ internal sealed partial class MainForm
         string last = _monitor.LastSuccess?.CheckedAt.ToString("HH:mm:ss") ?? "尚无";
         string period = _monitor.ActualPeriod is { } elapsed && elapsed.TotalSeconds >= 0 ? $"{elapsed.TotalSeconds:0.#}s" : "—";
         string loop = _monitor.Fault != null ? "异常停止" : !_monitor.IsRunning ? "已暂停" : _monitor.IsStandingBy ? "待机" : "运行";
-        string protection = !_inspection.Known ? "规则未核验" : _isTripped ? $"双栈覆盖 {_inspection.Verified.Length}/{total}" : $"匹配 {total} 个程序";
+        string protection = !_inspection.Known ? "规则未核验" : _isTripped ? $"四层覆盖 {_inspection.Verified.Length}/{total}" : $"匹配 {total} 个程序";
         _health.Text = $"监控{loop}   ·   {protection}   ·   上次成功 {last}   ·   失败 {_monitor.Failures} 次   ·   间隔 {period}   ·   回显请求 {_network.LastRequestCount}   ·   查看详情 ›";
         _health.ForeColor = _monitor.Fault != null || _saveError != null || _monitor.Failures > 0 || total == 0 ||
-            !_inspection.Known || _index.Errors.Length != 0 ? _palette.Warning : _palette.TextMuted;
+            !_inspection.Known || _index.Errors.Length != 0 || (_config.WarnOnConflictVpn && _monitor.HasTunAndConflictVpn)
+            ? _palette.Warning : _palette.TextMuted;
         _lblLastCheck.Text = _monitor.LastCheckedAt == null ? "等待检测" :
             $"最近 {_monitor.LastCheckedAt:HH:mm:ss} · {_monitor.LastDuration.TotalSeconds:0.#}s";
         _lblCurrentIp.Text = p?.IpAddress ?? (_monitor.IsStandingBy ? "静默待机" :
@@ -68,7 +101,16 @@ internal sealed partial class MainForm
         _lblCurrentGeo.Text = p?.GeoInfo?.DisplayLabel ?? "归属地待确认";
         _lblCurrentGeo.ForeColor = _config.IsForbidden(p?.GeoInfo?.CountryCode) ? _palette.Danger :
             string.IsNullOrWhiteSpace(p?.GeoInfo?.CountryCode) ? _palette.Warning : _palette.Success;
-        _lblProxyChannel.Text = _monitor.LastProxyChannel;
+        if (_config.WarnOnConflictVpn && _monitor.ActiveConflictVpns.Length > 0)
+        {
+            _lblProxyChannel.Text = $"{_monitor.LastProxyChannel}\n⚠ 校园/企业 VPN: {string.Join("、", _monitor.ActiveConflictVpns)}";
+            _lblProxyChannel.ForeColor = _monitor.HasTunAndConflictVpn ? _palette.Danger : _palette.Warning;
+        }
+        else
+        {
+            _lblProxyChannel.Text = _monitor.LastProxyChannel;
+            _lblProxyChannel.ForeColor = _palette.TextMuted;
+        }
 
         string title, subtitle;
         int level;
@@ -93,6 +135,8 @@ internal sealed partial class MainForm
             (title, subtitle, level) = ("地区待确认", "当前无法核对地区，暂不自动新增信任", 2);
         else if (_monitor.ConsecutiveDeviations > 0 || !_config.IsAllowed(p.IpAddress!, p.GeoInfo?.CountryCode, p.GeoInfo?.Asn))
             (title, subtitle, level) = ("出口未受信任", "当前地址未通过基准、白名单或同区同运营商校验", 2);
+        else if (_config.WarnOnConflictVpn && _monitor.HasTunAndConflictVpn)
+            (title, subtitle, level) = ("VPN 与 TUN 冲突", $"检测到 TUN 与 {string.Join("、", _monitor.ActiveConflictVpns)} 并存，建议关闭 TUN 改用纯系统代理", 2);
         else
         {
             string modeLabel = (_config.UseWhitelistMode, _config.AllowSameCountryAsn) switch
@@ -102,8 +146,11 @@ internal sealed partial class MainForm
                 (false, true) => "单基准 + 同区同运营商",
                 (false, false) => "单 IP 基准"
             };
+            string vpnTag = _config.WarnOnConflictVpn && _monitor.ActiveConflictVpns.Length > 0
+                ? $" · ⚠ 检测到 VPN（出口正常）"
+                : "";
             (title, subtitle, level) = ("监控运行中",
-                modeLabel + $" · 连续偏离 {_config.MaxAllowedDeviations + 1} 次触发 · 监测本工具的出口", 5);
+                modeLabel + $" · 连续偏离 {_config.MaxAllowedDeviations + 1} 次触发" + vpnTag, 5);
         }
 
         if (_saveError != null)

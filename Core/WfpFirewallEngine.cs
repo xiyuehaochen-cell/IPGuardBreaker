@@ -12,6 +12,8 @@ internal sealed class WfpFirewallEngine : IRuleStore
 
     private static readonly Guid FWPM_LAYER_ALE_AUTH_CONNECT_V4 = new("c38d57d1-05a7-4c33-904f-7fbceee60e82");
     private static readonly Guid FWPM_LAYER_ALE_AUTH_CONNECT_V6 = new("4a72393b-319f-44bc-84c3-ba54dcb3b6b4");
+    private static readonly Guid FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 = new("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
+    private static readonly Guid FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 = new("a3b42c97-9f04-4672-b87e-cee9c483257f");
     private static readonly Guid FWPM_CONDITION_ALE_APP_ID = new("d78e1e87-8644-4ea5-9437-d809ecefc971");
 
     private const uint RPC_C_AUTHN_WINNT = 10;
@@ -71,16 +73,20 @@ internal sealed class WfpFirewallEngine : IRuleStore
             {
                 if (!processed.Add(expected)) continue;
                 var flags = state.For(expected);
-                if (flags == Families.Both) continue;
+                if (flags == Families.All) continue;
                 // Never delete old coverage to rebuild. Preserve it even if this transaction fails.
                 CheckStatus(FwpmGetAppIdFromFileName0(exe, out var appId), "复核应用标识");
                 try
                 {
                     if (BlobKey(appId) != expected) throw new IOException($"程序路径发生变化 · {exe}");
                     if (!flags.HasFlag(Families.V4))
-                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V4, appId, exe, reason, "IPv4");
+                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V4, appId, exe, reason, "IPv4-Out");
                     if (!flags.HasFlag(Families.V6))
-                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V6, appId, exe, reason, "IPv6");
+                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V6, appId, exe, reason, "IPv6-Out");
+                    if (!flags.HasFlag(Families.RecvV4))
+                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, appId, exe, reason, "IPv4-In");
+                    if (!flags.HasFlag(Families.RecvV6))
+                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, appId, exe, reason, "IPv6-In");
                 }
                 finally { if (appId != IntPtr.Zero) FwpmFreeMemory0(ref appId); }
             }
@@ -272,7 +278,9 @@ internal sealed class WfpFirewallEngine : IRuleStore
                             Marshal.PtrToStructure<Guid>(filter.providerKey) != ProviderKey ||
                             filter.subLayerKey != SubLayerKey) continue;
                         var family = filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V4 ? Families.V4 :
-                            filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V6 ? Families.V6 : Families.None;
+                            filter.layerKey == FWPM_LAYER_ALE_AUTH_CONNECT_V6 ? Families.V6 :
+                            filter.layerKey == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 ? Families.RecvV4 :
+                            filter.layerKey == FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 ? Families.RecvV6 : Families.None;
                         string key = "";
                         if (family != Families.None && (filter.flags & FWPM_FILTER_FLAG_DISABLED) == 0 &&
                             (filter.flags & FWPM_FILTER_FLAG_PERSISTENT) != 0 &&

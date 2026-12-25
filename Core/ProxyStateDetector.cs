@@ -10,9 +10,13 @@ public sealed record LocalProxyStatus(
     bool SystemProxyActive,
     string? SystemProxyLabel,
     bool TunActive,
-    string? TunAdapterName)
+    string? TunAdapterName,
+    string[]? ConflictVpnAdapters = null)
 {
     public bool IsAnyProxyActive => SystemProxyActive || TunActive;
+    public string[] ActiveConflictVpns => ConflictVpnAdapters ?? [];
+    public bool HasConflictVpn => ActiveConflictVpns.Length > 0;
+    public bool HasTunAndConflictVpn => TunActive && HasConflictVpn;
 
     public string SummaryLabel
     {
@@ -32,7 +36,8 @@ public sealed record LocalProxyStatus(
 /// <summary>
 /// Lightweight, zero-network-traffic detector for:
 /// 1. Windows System Proxy & TUN virtual adapters (Mihomo / Clash / sing-box / Wintun)
-/// 2. Active protected AI processes (ignoring passive background helpers like GeminiAppLauncher)
+/// 2. Active third-party campus/enterprise VPN adapters (Sangfor aTrust / EasyConnect / AnyConnect / etc.)
+/// 3. Active protected AI processes (ignoring passive background helpers like GeminiAppLauncher)
 /// </summary>
 public static class ProxyStateDetector
 {
@@ -40,6 +45,26 @@ public static class ProxyStateDetector
     [
         "mihomo", "meta tunnel", "clash", "sing-tun", "singbox", "v2ray", "nekobox", "wintun", "flclash"
     ];
+
+    private static readonly string[] ConflictVpnKeywords =
+    [
+        "sangfor", "atrust", "easyconnect", "anyconnect", "cisco", "globalprotect", "pangp",
+        "pulse secure", "ivanti", "juniper", "fortinet", "fortissl", "openvpn", "tap-windows",
+        "wireguard", "array ssl", "hillstone", "secoclient", "topsec", "venustech"
+    ];
+
+    internal static bool IsTunAdapter(string? name, string? description)
+    {
+        var combined = $"{name} {description}".ToLowerInvariant();
+        return TunKeywords.Any(k => combined.Contains(k));
+    }
+
+    internal static bool IsConflictVpnAdapter(string? name, string? description)
+    {
+        if (IsTunAdapter(name, description)) return false;
+        var combined = $"{name} {description}".ToLowerInvariant();
+        return ConflictVpnKeywords.Any(k => combined.Contains(k));
+    }
 
     private static readonly HashSet<string> PassiveHelperExeNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -56,6 +81,7 @@ public static class ProxyStateDetector
 
         bool tunOn = false;
         string? tunName = null;
+        var conflictVpns = new List<string>();
         try
         {
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
@@ -63,12 +89,16 @@ public static class ProxyStateDetector
                 if (nic.OperationalStatus != OperationalStatus.Up)
                     continue;
 
-                var combined = $"{nic.Name} {nic.Description}".ToLowerInvariant();
-                if (TunKeywords.Any(k => combined.Contains(k)))
+                if (!tunOn && IsTunAdapter(nic.Name, nic.Description))
                 {
                     tunOn = true;
                     tunName = nic.Name;
-                    break;
+                }
+                else if (IsConflictVpnAdapter(nic.Name, nic.Description))
+                {
+                    var label = string.IsNullOrWhiteSpace(nic.Description) ? nic.Name : nic.Description.Trim();
+                    if (!conflictVpns.Contains(label, StringComparer.OrdinalIgnoreCase))
+                        conflictVpns.Add(label);
                 }
             }
         }
@@ -77,7 +107,7 @@ public static class ProxyStateDetector
             // Ignore adapter enumeration errors
         }
 
-        return new LocalProxyStatus(sysProxyOn, sysProxyOn ? proxyLabel : null, tunOn, tunName);
+        return new LocalProxyStatus(sysProxyOn, sysProxyOn ? proxyLabel : null, tunOn, tunName, conflictVpns.ToArray());
     }
 
     /// <summary>

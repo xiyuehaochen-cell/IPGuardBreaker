@@ -3,7 +3,7 @@ using IPGuardBreaker.Models;
 
 namespace IPGuardBreaker.Core;
 
-internal sealed record LocalStatus(bool ProxyOn, string Label, string[] Running);
+internal sealed record LocalStatus(bool ProxyOn, string Label, string[] Running, bool TunOn = false, string[]? ConflictVpns = null);
 internal sealed record TripRequest(string Reason, IpProbeResult? Probe, bool Manual = false);
 
 internal static class TrustPolicy
@@ -44,6 +44,7 @@ internal sealed class IpMonitorService : IAsyncDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource? _loopCts;
     private Task _loop = Task.CompletedTask;
+    private readonly object _delayLock = new();
     private CancellationTokenSource? _delay;
     private int _graceVersion, _loopVersion;
     private bool _disposed;
@@ -59,6 +60,9 @@ internal sealed class IpMonitorService : IAsyncDisposable
     public IpProbeResult? LastAttempt { get; private set; }
     public IpProbeResult? LastSuccess { get; private set; }
     public string LastProxyChannel { get; private set; } = "未检测";
+    public string[] ActiveConflictVpns { get; private set; } = [];
+    public bool IsTunActive { get; private set; }
+    public bool HasTunAndConflictVpn => IsTunActive && ActiveConflictVpns.Length > 0;
     public string? LastDetectedIp => LastSuccess?.IpAddress;
     public DateTime? LastCheckedAt => LastAttempt?.CheckedAt;
     public TimeSpan? ActualPeriod { get; private set; }
@@ -70,6 +74,7 @@ internal sealed class IpMonitorService : IAsyncDisposable
 
     public event Action<IpProbeResult, int>? ProbeCompleted;
     public event Action<TripRequest>? TripTriggered;
+    public event Action<string[], bool>? ConflictVpnChanged;
     public event Action<string>? Notice;
     public event Action? Changed;
 
@@ -105,6 +110,15 @@ internal sealed class IpMonitorService : IAsyncDisposable
 
     public void ResetDeviationCount() => ConsecutiveDeviations = 0;
 
+    public void WakeNow()
+    {
+        if (_disposed || !IsRunning) return;
+        lock (_delayLock)
+        {
+            try { _delay?.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
     public void StartGracePeriod(int seconds)
     {
         if (_tripped()) return;
@@ -112,7 +126,7 @@ internal sealed class IpMonitorService : IAsyncDisposable
         _graceUntil = Now.AddSeconds(Math.Clamp(seconds, 5, 300));
         ResetDeviationCount();
         IsStandingBy = false;
-        _delay?.Cancel();
+        WakeNow();
     }
 
     public void CancelGrace()
@@ -262,10 +276,10 @@ internal sealed class IpMonitorService : IAsyncDisposable
     private async Task DelayAsync(int seconds, CancellationToken ct)
     {
         using var delay = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        _delay = delay;
+        lock (_delayLock) _delay = delay;
         try { await Task.Delay(TimeSpan.FromSeconds(seconds), _clock, delay.Token); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
-        finally { _delay = null; }
+        finally { lock (_delayLock) { if (ReferenceEquals(_delay, delay)) _delay = null; } }
     }
 
     private async Task RunAsync(CancellationToken ct)
@@ -285,18 +299,20 @@ internal sealed class IpMonitorService : IAsyncDisposable
                     }
                     continue;
                 }
-                if (!_tripped() && (_config.AutoStandbyWhenNoProxy || _config.InstantTripOnBareProtectedApp))
+                if (!_tripped() && (_config.AutoStandbyWhenNoProxy || _config.InstantTripOnBareProtectedApp || _config.WarnOnConflictVpn))
                 {
                     var status = await _local(ct);
                     ct.ThrowIfCancellationRequested();
                     if (IsInGracePeriod) continue;
                     LastProxyChannel = status.Label;
+                    UpdateConflictVpnState(status);
                     if (!status.ProxyOn && status.Running.Length > 0 && _config.InstantTripOnBareProtectedApp)
                     {
                         await DelayAsync(1, ct);
                         if (IsInGracePeriod) continue;
                         status = await _local(ct);
                         ct.ThrowIfCancellationRequested();
+                        UpdateConflictVpnState(status);
                         if (!status.ProxyOn && status.Running.Length > 0 && !_tripped() && !IsInGracePeriod && _config.InstantTripOnBareProtectedApp)
                         {
                             IsStandingBy = false;
@@ -340,6 +356,18 @@ internal sealed class IpMonitorService : IAsyncDisposable
             CancelGrace();
             if (!_disposed) Notice?.Invoke(Fault == null ? "监控已暂停" : $"监控异常停止 · {Fault}");
         }
+    }
+
+    private void UpdateConflictVpnState(LocalStatus status)
+    {
+        var nextVpns = status.ConflictVpns ?? [];
+        bool nextTun = status.TunOn;
+        bool prevTunConflict = HasTunAndConflictVpn;
+        bool listChanged = !nextVpns.SequenceEqual(ActiveConflictVpns, StringComparer.OrdinalIgnoreCase);
+        ActiveConflictVpns = nextVpns;
+        IsTunActive = nextTun;
+        if (_config.WarnOnConflictVpn && (listChanged || HasTunAndConflictVpn != prevTunConflict))
+            ConflictVpnChanged?.Invoke(nextVpns, HasTunAndConflictVpn);
     }
 
     public async ValueTask DisposeAsync()
