@@ -130,22 +130,56 @@ internal sealed record TargetIndex(Dictionary<string, string[]> ByPath, string[]
             var found = new List<string>();
             try
             {
-                string path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target.Path.Trim()));
-                if (target.IsDirectory && Directory.Exists(path))
+                if (target.IsPackage)
                 {
-                    foreach (string file in Directory.EnumerateFiles(path, "*.exe", options))
+                    string pfn = target.Path.Trim();
+                    if (!MsixPackageHelper.IsValidPackageFamilyName(pfn))
                     {
-                        string name = Path.GetFileName(file);
-                        if (name.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase) ||
-                            name.Equals("unins000.exe", StringComparison.OrdinalIgnoreCase)) continue;
-                        found.Add(file);
+                        errors.Add($"{target.Name} · 无效的商店应用包名 · {pfn}");
+                    }
+                    else
+                    {
+                        var installDirs = MsixPackageHelper.GetInstallLocations(pfn);
+                        foreach (string dir in installDirs)
+                        {
+                            if (!Directory.Exists(dir)) continue;
+                            foreach (string file in Directory.EnumerateFiles(dir, "*.exe", options))
+                            {
+                                string name = Path.GetFileName(file);
+                                if (name.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase) ||
+                                    name.Equals("unins000.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                                found.Add(file);
+                            }
+                        }
+
+                        if (installDirs.Length > 0 || MsixPackageHelper.HasRunningProcessForPackage(pfn))
+                        {
+                            // Package token identity rule: covers both package EXEs and child WebView2 (msedgewebview2.exe)
+                            found.Add(MsixPackageHelper.BuildTargetToken(pfn));
+                        }
                     }
                 }
-                else if (!target.IsDirectory && File.Exists(path)) found.Add(path);
+                else
+                {
+                    string path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target.Path.Trim()));
+                    if (target.IsDirectory && Directory.Exists(path))
+                    {
+                        foreach (string file in Directory.EnumerateFiles(path, "*.exe", options))
+                        {
+                            string name = Path.GetFileName(file);
+                            if (name.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase) ||
+                                name.Equals("unins000.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                            found.Add(file);
+                        }
+                    }
+                    else if (!target.IsDirectory && File.Exists(path)) found.Add(path);
+                }
             }
             catch (Exception ex) { errors.Add($"{target.Name} · 扫描未完成 · {ex.Message}"); }
-            map[target.Path] = found.Where(f => !string.Equals(f, Environment.ProcessPath,
-                StringComparison.OrdinalIgnoreCase)).ToArray();
+            map[target.Path] = found
+                .Where(f => !string.Equals(f, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
         }
         return new(map, errors.ToArray());
     }

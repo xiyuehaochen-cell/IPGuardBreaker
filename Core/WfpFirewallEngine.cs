@@ -15,6 +15,7 @@ internal sealed class WfpFirewallEngine : IRuleStore
     private static readonly Guid FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 = new("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
     private static readonly Guid FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 = new("a3b42c97-9f04-4672-b87e-cee9c483257f");
     private static readonly Guid FWPM_CONDITION_ALE_APP_ID = new("d78e1e87-8644-4ea5-9437-d809ecefc971");
+    private static readonly Guid FWPM_CONDITION_ALE_USER_ID = new("af043a0a-b34d-4f86-979c-c90371af6e66");
 
     private const uint RPC_C_AUTHN_WINNT = 10;
     private const uint FWPM_PROVIDER_FLAG_PERSISTENT = 0x00000001;
@@ -23,6 +24,7 @@ internal sealed class WfpFirewallEngine : IRuleStore
 
     private const uint FWP_UINT8 = 1;
     private const uint FWP_BYTE_BLOB_TYPE = 12;
+    private const uint FWP_SECURITY_DESCRIPTOR_TYPE = 14;
     private const uint FWP_MATCH_EQUAL = 0;
     private const uint FWP_ACTION_BLOCK = 0x00001001; // FWP_ACTION_FLAG_TERMINATING | 0x0001
 
@@ -32,7 +34,7 @@ internal sealed class WfpFirewallEngine : IRuleStore
 
     private const uint FWPM_FILTER_FLAG_DISABLED = 0x20;
 
-    private static string BlobKey(IntPtr ptr)
+    private static byte[] BlobBytes(IntPtr ptr)
     {
         if (ptr == IntPtr.Zero) throw new InvalidDataException("应用标识为空");
         var blob = Marshal.PtrToStructure<FWP_BYTE_BLOB>(ptr);
@@ -40,13 +42,20 @@ internal sealed class WfpFirewallEngine : IRuleStore
             throw new InvalidDataException("应用标识长度无效");
         var bytes = new byte[blob.size];
         Marshal.Copy(blob.data, bytes, 0, bytes.Length);
-        return Convert.ToBase64String(bytes);
+        return bytes;
     }
+
+    private static string BlobKey(IntPtr ptr) => Convert.ToBase64String(BlobBytes(ptr));
 
     public string Resolve(string path)
     {
+        if (MsixPackageHelper.TryParseTargetToken(path, out var pfn))
+        {
+            var sdBytes = MsixPackageHelper.BuildSecurityDescriptorBytes(pfn);
+            return MsixPackageHelper.NormalizeSecurityDescriptorKey(sdBytes);
+        }
         CheckStatus(FwpmGetAppIdFromFileName0(path, out var ptr), "读取应用标识");
-        try { return BlobKey(ptr); }
+        try { return "app:" + BlobKey(ptr); }
         finally { if (ptr != IntPtr.Zero) FwpmFreeMemory0(ref ptr); }
     }
 
@@ -60,42 +69,167 @@ internal sealed class WfpFirewallEngine : IRuleStore
     public void AddMissing(IReadOnlyDictionary<string, string> paths, string reason)
     {
         if (paths.Count == 0) return;
+
+        var appEntries = new List<(string Target, string Expected)>();
+        var pkgEntries = new List<(string Target, string Pfn, string Expected)>();
+        foreach (var (target, expected) in paths)
+        {
+            if (MsixPackageHelper.TryParseTargetToken(target, out var pfn))
+                pkgEntries.Add((target, pfn, expected));
+            else
+                appEntries.Add((target, expected));
+        }
+
         IntPtr engine = OpenEngine();
-        bool inTransaction = false;
         try
         {
-            CheckStatus(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
-            inTransaction = true;
-            EnsureProviderAndSubLayer(engine);
-            var state = ReadRules(engine);
-            var processed = new HashSet<string>();
-            foreach (var (exe, expected) in paths)
+            // Commit standard executable ALE_APP_ID rules in Transaction 1 so any MSIX token rule issue
+            // can never roll back core executable protection.
+            if (appEntries.Count > 0)
             {
-                if (!processed.Add(expected)) continue;
-                var flags = state.For(expected);
-                if (flags == Families.All) continue;
-                // Never delete old coverage to rebuild. Preserve it even if this transaction fails.
-                CheckStatus(FwpmGetAppIdFromFileName0(exe, out var appId), "复核应用标识");
+                bool inTx = false;
                 try
                 {
-                    if (BlobKey(appId) != expected) throw new IOException($"程序路径发生变化 · {exe}");
-                    if (!flags.HasFlag(Families.V4))
-                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V4, appId, exe, reason, "IPv4-Out");
-                    if (!flags.HasFlag(Families.V6))
-                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V6, appId, exe, reason, "IPv6-Out");
-                    if (!flags.HasFlag(Families.RecvV4))
-                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, appId, exe, reason, "IPv4-In");
-                    if (!flags.HasFlag(Families.RecvV6))
-                        AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, appId, exe, reason, "IPv6-In");
+                    CheckStatus(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
+                    inTx = true;
+                    EnsureProviderAndSubLayer(engine);
+                    var state = ReadRules(engine);
+                    var processed = new HashSet<string>();
+                    foreach (var (exe, expected) in appEntries)
+                    {
+                        if (!processed.Add(expected)) continue;
+                        var flags = state.For(expected);
+                        if (flags == Families.All) continue;
+                        // Never delete old coverage to rebuild. Preserve it even if this transaction fails.
+                        CheckStatus(FwpmGetAppIdFromFileName0(exe, out var appId), "复核应用标识");
+                        try
+                        {
+                            if ("app:" + BlobKey(appId) != expected) throw new IOException($"程序路径发生变化 · {exe}");
+                            AddMissingLayerFilters(engine, flags, FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE, appId, Path.GetFileName(exe), reason);
+                        }
+                        finally { if (appId != IntPtr.Zero) FwpmFreeMemory0(ref appId); }
+                    }
+                    CheckStatus(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
+                    inTx = false;
                 }
-                finally { if (appId != IntPtr.Zero) FwpmFreeMemory0(ref appId); }
+                finally
+                {
+                    if (inTx) FwpmTransactionAbort0(engine);
+                }
             }
-            CheckStatus(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
-            inTransaction = false;
+
+            // Commit MSIX package token rules (WIN://SYSAPPID via ALE_USER_ID Conditional ACE) in Transaction 2
+            // to block child WebView2 (msedgewebview2.exe) processes belonging to the package without touching Clash UI.
+            if (pkgEntries.Count > 0)
+            {
+                bool inTx = false;
+                try
+                {
+                    CheckStatus(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0(MSIX)");
+                    inTx = true;
+                    EnsureProviderAndSubLayer(engine);
+                    var state = ReadRules(engine);
+                    var processed = new HashSet<string>();
+                    foreach (var (_, pfn, expected) in pkgEntries)
+                    {
+                        if (!processed.Add(expected)) continue;
+                        var flags = state.For(expected);
+                        if (flags == Families.All) continue;
+                        byte[] sdBytes = MsixPackageHelper.BuildSecurityDescriptorBytes(pfn);
+                        if (MsixPackageHelper.NormalizeSecurityDescriptorKey(sdBytes) != expected)
+                            throw new IOException($"MSIX 令牌标识不一致 · {pfn}");
+                        IntPtr sdDataPtr = Marshal.AllocHGlobal(sdBytes.Length);
+                        IntPtr sdBlobPtr = Marshal.AllocHGlobal(Marshal.SizeOf<FWP_BYTE_BLOB>());
+                        try
+                        {
+                            Marshal.Copy(sdBytes, 0, sdDataPtr, sdBytes.Length);
+                            Marshal.StructureToPtr(new FWP_BYTE_BLOB { size = (uint)sdBytes.Length, data = sdDataPtr }, sdBlobPtr, false);
+                            AddMissingLayerFilters(engine, flags, FWPM_CONDITION_ALE_USER_ID, FWP_SECURITY_DESCRIPTOR_TYPE, sdBlobPtr, $"MSIX:{pfn}", reason);
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(sdBlobPtr);
+                            Marshal.FreeHGlobal(sdDataPtr);
+                        }
+                    }
+                    CheckStatus(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0(MSIX)");
+                    inTx = false;
+                }
+                finally
+                {
+                    if (inTx) FwpmTransactionAbort0(engine);
+                }
+            }
         }
         finally
         {
-            if (inTransaction) FwpmTransactionAbort0(engine);
+            FwpmEngineClose0(engine);
+        }
+    }
+
+    private static void AddMissingLayerFilters(
+        IntPtr engine,
+        Families flags,
+        Guid conditionKey,
+        uint conditionType,
+        IntPtr blobPtr,
+        string displayTarget,
+        string reason)
+    {
+        if (!flags.HasFlag(Families.V4))
+            AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V4, conditionKey, conditionType, blobPtr, displayTarget, reason, "IPv4-Out");
+        if (!flags.HasFlag(Families.V6))
+            AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_CONNECT_V6, conditionKey, conditionType, blobPtr, displayTarget, reason, "IPv6-Out");
+        if (!flags.HasFlag(Families.RecvV4))
+            AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, conditionKey, conditionType, blobPtr, displayTarget, reason, "IPv4-In");
+        if (!flags.HasFlag(Families.RecvV6))
+            AddBlockFilter(engine, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, conditionKey, conditionType, blobPtr, displayTarget, reason, "IPv6-In");
+    }
+
+    /// <summary>
+    /// Non-destructive probe verifying whether the local Windows BFE accepts and round-trips
+    /// a WIN://SYSAPPID Conditional ACE filter inside an aborted transaction (zero persistent side effects).
+    /// </summary>
+    internal static (bool Supported, string Detail) ProbeMsixTokenRuleSupport(string packageFamilyName)
+    {
+        string expected = MsixPackageHelper.NormalizeSecurityDescriptorKey(
+            MsixPackageHelper.BuildSecurityDescriptorBytes(packageFamilyName));
+        byte[] sdBytes = MsixPackageHelper.BuildSecurityDescriptorBytes(packageFamilyName);
+
+        IntPtr engine = OpenEngine();
+        bool inTx = false;
+        try
+        {
+            CheckStatus(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
+            inTx = true;
+            EnsureProviderAndSubLayer(engine);
+            IntPtr sdDataPtr = Marshal.AllocHGlobal(sdBytes.Length);
+            IntPtr sdBlobPtr = Marshal.AllocHGlobal(Marshal.SizeOf<FWP_BYTE_BLOB>());
+            try
+            {
+                Marshal.Copy(sdBytes, 0, sdDataPtr, sdBytes.Length);
+                Marshal.StructureToPtr(new FWP_BYTE_BLOB { size = (uint)sdBytes.Length, data = sdDataPtr }, sdBlobPtr, false);
+                AddMissingLayerFilters(engine, Families.None, FWPM_CONDITION_ALE_USER_ID, FWP_SECURITY_DESCRIPTOR_TYPE, sdBlobPtr, $"MSIX:{packageFamilyName}", "self-test");
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(sdBlobPtr);
+                Marshal.FreeHGlobal(sdDataPtr);
+            }
+
+            var readBack = ReadRules(engine);
+            bool matched = readBack.For(expected) == Families.All;
+            return matched
+                ? (true, $"BFE 接受并回读验证 4 层 WIN://SYSAPPID 规则 ({packageFamilyName})")
+                : (false, $"BFE 写入后回读状态为 {readBack.For(expected)} (期望 All)");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+        finally
+        {
+            if (inTx) FwpmTransactionAbort0(engine);
             FwpmEngineClose0(engine);
         }
     }
@@ -197,13 +331,15 @@ internal sealed class WfpFirewallEngine : IRuleStore
     private static void AddBlockFilter(
         IntPtr engine,
         Guid layerKey,
-        IntPtr appIdBlobPtr,
-        string exePath,
+        Guid conditionKey,
+        uint conditionType,
+        IntPtr blobPtr,
+        string displayTarget,
         string reason,
         string protoLabel)
     {
-        IntPtr fName = Marshal.StringToHGlobalUni($"IPGuardBreaker Block [{protoLabel}] {Path.GetFileName(exePath)}");
-        IntPtr fDesc = Marshal.StringToHGlobalUni($"IPGuardBreaker · {Path.GetFileName(exePath)} · {protoLabel}");
+        IntPtr fName = Marshal.StringToHGlobalUni($"IPGuardBreaker Block [{protoLabel}] {displayTarget}");
+        IntPtr fDesc = Marshal.StringToHGlobalUni($"IPGuardBreaker · {displayTarget} · {protoLabel}");
         IntPtr providerKeyPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Guid>());
         IntPtr conditionPtr = Marshal.AllocHGlobal(Marshal.SizeOf<FWPM_FILTER_CONDITION0>());
 
@@ -213,12 +349,12 @@ internal sealed class WfpFirewallEngine : IRuleStore
 
             var cond = new FWPM_FILTER_CONDITION0
             {
-                fieldKey = FWPM_CONDITION_ALE_APP_ID,
+                fieldKey = conditionKey,
                 matchType = FWP_MATCH_EQUAL,
                 conditionValue = new FWP_VALUE0
                 {
-                    type = FWP_BYTE_BLOB_TYPE,
-                    value = appIdBlobPtr
+                    type = conditionType,
+                    value = blobPtr
                 }
             };
             Marshal.StructureToPtr(cond, conditionPtr, false);
@@ -238,7 +374,7 @@ internal sealed class WfpFirewallEngine : IRuleStore
             };
 
             var status = FwpmFilterAdd0(engine, ref filter, IntPtr.Zero, out _);
-            CheckStatus(status, $"FwpmFilterAdd0({Path.GetFileName(exePath)}, {protoLabel})");
+            CheckStatus(status, $"FwpmFilterAdd0({displayTarget}, {protoLabel})");
         }
         finally
         {
@@ -290,7 +426,10 @@ internal sealed class WfpFirewallEngine : IRuleStore
                             var c = Marshal.PtrToStructure<FWPM_FILTER_CONDITION0>(filter.filterCondition);
                             if (c.fieldKey == FWPM_CONDITION_ALE_APP_ID && c.matchType == FWP_MATCH_EQUAL &&
                                 c.conditionValue.type == FWP_BYTE_BLOB_TYPE)
-                                key = BlobKey(c.conditionValue.value);
+                                key = "app:" + BlobKey(c.conditionValue.value);
+                            else if (c.fieldKey == FWPM_CONDITION_ALE_USER_ID && c.matchType == FWP_MATCH_EQUAL &&
+                                c.conditionValue.type == FWP_SECURITY_DESCRIPTOR_TYPE)
+                                key = MsixPackageHelper.NormalizeSecurityDescriptorKey(BlobBytes(c.conditionValue.value));
                         }
                         rules.Add(new Rule(filter.filterId, key, key.Length == 0 ? Families.None : family));
                     }

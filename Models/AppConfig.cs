@@ -7,6 +7,7 @@ public sealed record ProtectedTarget
     public string Name { get; set; } = string.Empty;
     public string Path { get; set; } = string.Empty;
     public bool IsDirectory { get; set; }
+    public bool IsPackage { get; set; }
     public bool Enabled { get; set; } = true;
 }
 
@@ -238,7 +239,8 @@ public sealed class AppConfig
             ?? throw new InvalidDataException("配置为空");
         if (cfg.SchemaVersion > 2) throw new NotSupportedException("配置来自更新版本，请使用对应版本的程序。");
         if (cfg.Targets == null || cfg.Whitelist == null ||
-            cfg.Targets.Concat(cfg.TripScope ?? []).Any(t => t == null || string.IsNullOrWhiteSpace(t.Path)) ||
+            cfg.Targets.Concat(cfg.TripScope ?? []).Any(t => t == null || string.IsNullOrWhiteSpace(t.Path) ||
+                (t.IsPackage && !IPGuardBreaker.Core.MsixPackageHelper.IsValidPackageFamilyName(t.Path))) ||
             cfg.Whitelist.Any(w => w == null || !System.Net.IPAddress.TryParse(w.Ip, out _)) ||
             (!string.IsNullOrWhiteSpace(cfg.BaselineIp) && !System.Net.IPAddress.TryParse(cfg.BaselineIp, out _)))
             throw new InvalidDataException("目标或 IP 列表格式不正确");

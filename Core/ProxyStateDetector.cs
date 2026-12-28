@@ -71,7 +71,9 @@ public static class ProxyStateDetector
         "GeminiAppLauncher.exe",
         "GeminiCrashpadHandler.exe",
         "elevate.exe",
-        "agy-desktop-helper.exe"
+        "agy-desktop-helper.exe",
+        "RuntimeBroker.exe",
+        "createdump.exe"
     };
 
     public static LocalProxyStatus DetectProxyStatus()
@@ -112,15 +114,22 @@ public static class ProxyStateDetector
 
     /// <summary>
     /// Returns the list of currently running protected app names (excluding passive boot helpers).
+    /// Matches both executable paths and MSIX PackageFamilyName tokens (covering child WebView2 processes).
     /// </summary>
     public static List<string> FindRunningActiveProtectedApps(IEnumerable<string> targets)
     {
-        var protectedPaths = new HashSet<string>(
-            targets
-                .Where(p => !PassiveHelperExeNames.Contains(Path.GetFileName(p))),
-            StringComparer.OrdinalIgnoreCase);
+        var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var protectedPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in targets)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (MsixPackageHelper.TryParseTargetToken(raw, out var pfn))
+                protectedPackages.Add(pfn);
+            else if (!PassiveHelperExeNames.Contains(Path.GetFileName(raw)))
+                protectedPaths.Add(raw);
+        }
 
-        if (protectedPaths.Count == 0)
+        if (protectedPaths.Count == 0 && protectedPackages.Count == 0)
             return [];
 
         var running = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -132,6 +141,16 @@ public static class ProxyStateDetector
                 if (path != null && protectedPaths.Contains(path))
                 {
                     running.Add(Path.GetFileName(path));
+                }
+                else if (protectedPackages.Count > 0)
+                {
+                    var pfn = MsixPackageHelper.TryGetProcessPackageFamilyName((uint)proc.Id);
+                    if (pfn != null && protectedPackages.Contains(pfn))
+                    {
+                        var exeName = path != null ? Path.GetFileName(path) : proc.ProcessName;
+                        if (!PassiveHelperExeNames.Contains(exeName))
+                            running.Add($"{exeName} ({pfn.Split('_')[0]})");
+                    }
                 }
             }
             catch
@@ -150,17 +169,31 @@ public static class ProxyStateDetector
     // Never escalate a close request into a forced exit. The other app owns its save prompt.
     public static void RequestClose(IEnumerable<string> paths)
     {
-        var protectedPaths = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        var protectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var protectedPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in paths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (MsixPackageHelper.TryParseTargetToken(raw, out var pfn))
+                protectedPackages.Add(pfn);
+            else
+                protectedPaths.Add(raw);
+        }
+
         foreach (var proc in Process.GetProcesses())
         {
             using (proc)
             {
                 try
                 {
+                    if (proc.HasExited || proc.MainWindowHandle == IntPtr.Zero) continue;
                     var path = TryGetProcessPath((uint)proc.Id);
-                    if (path != null && protectedPaths.Contains(path) &&
-                        !PassiveHelperExeNames.Contains(Path.GetFileName(path)) &&
-                        !proc.HasExited && proc.MainWindowHandle != IntPtr.Zero)
+                    bool matched = (path != null && protectedPaths.Contains(path) &&
+                                    !PassiveHelperExeNames.Contains(Path.GetFileName(path))) ||
+                                   (protectedPackages.Count > 0 &&
+                                    MsixPackageHelper.TryGetProcessPackageFamilyName((uint)proc.Id) is { } pfn &&
+                                    protectedPackages.Contains(pfn));
+                    if (matched)
                         proc.CloseMainWindow();
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }

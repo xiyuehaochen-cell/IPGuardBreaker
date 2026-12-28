@@ -359,7 +359,7 @@ await Test("12 count final outcomes once; ignore reasons and maintenance", () =>
 
 await Test("13 x64 layout and assembly version", () =>
 {
-    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.5.1");
+    Assert(WfpFirewallEngine.LayoutOk && AppVersion.UserAgent == "IPGuardBreaker/2.6.0");
     return Task.CompletedTask;
 });
 
@@ -649,6 +649,102 @@ await Test("16 EnvironmentWatcher starts, deduplicates no-op proxy and noisy ada
     Assert(!EnvironmentWatcher.IsNoisyVirtualAdapter("WLAN", "Realtek 8852BE Wireless LAN WiFi 6 PCI-E NIC"));
     using var watcher = new EnvironmentWatcher();
     watcher.Start();
+    return Task.CompletedTask;
+});
+
+await Test("17 MSIX PackageFamilyName validation rejects malformed or SDDL injection strings", () =>
+{
+    Assert(MsixPackageHelper.IsValidPackageFamilyName("Facebook.Muse_8xx8rvfyw5nnt"));
+    Assert(MsixPackageHelper.IsValidPackageFamilyName("OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0"));
+    Assert(!MsixPackageHelper.IsValidPackageFamilyName(""));
+    Assert(!MsixPackageHelper.IsValidPackageFamilyName("NoUnderscore"));
+    Assert(!MsixPackageHelper.IsValidPackageFamilyName("Bad\"Quote_8xx8rvfyw5nnt"));
+    Assert(!MsixPackageHelper.IsValidPackageFamilyName("Bad)Paren_8xx8rvfyw5nnt"));
+    Assert(!MsixPackageHelper.IsValidPackageFamilyName("Bad Space_8xx8rvfyw5nnt"));
+    Assert(!MsixPackageHelper.IsValidPackageFamilyName(@"C:\Windows\System32"));
+    Assert(MsixPackageHelper.TryParseTargetToken("msix:Facebook.Muse_8xx8rvfyw5nnt", out var pfn) && pfn == "Facebook.Muse_8xx8rvfyw5nnt");
+    Assert(!MsixPackageHelper.TryParseTargetToken("msix:Bad\"Input_12345", out _));
+    Assert(!MsixPackageHelper.TryParseTargetToken(@"C:\Apps\Muse.Root.exe", out _));
+    return Task.CompletedTask;
+});
+
+await Test("17 MSIX WIN://SYSAPPID security descriptor serializes and normalizes deterministically", () =>
+{
+    string pfn = "Facebook.Muse_8xx8rvfyw5nnt";
+    string sddl = MsixPackageHelper.BuildSysAppIdSddl(pfn);
+    Assert(sddl.Contains("WIN://SYSAPPID Contains \"Facebook.Muse_8xx8rvfyw5nnt\""));
+    byte[] sd1 = MsixPackageHelper.BuildSecurityDescriptorBytes(pfn);
+    byte[] sd2 = MsixPackageHelper.BuildSecurityDescriptorBytes(pfn);
+    Assert(sd1.Length > 40 && sd1.SequenceEqual(sd2));
+    string key1 = MsixPackageHelper.NormalizeSecurityDescriptorKey(sd1);
+    string key2 = MsixPackageHelper.NormalizeSecurityDescriptorKey(sd2);
+    Assert(key1 == key2 && key1.StartsWith("sd:") && key1.Contains("FACEBOOK.MUSE_8XX8RVFYW5NNT"));
+    return Task.CompletedTask;
+});
+
+await Test("17 TargetIndex resolves MSIX package EXEs plus token target and tracks version upgrades", () =>
+{
+    var root = AppConfig.ConfigDirectory;
+    var v1 = Directory.CreateDirectory(Path.Combine(root, "App_7.19.0.0")).FullName;
+    var v2 = Directory.CreateDirectory(Path.Combine(root, "App_7.20.0.0")).FullName;
+    File.WriteAllText(Path.Combine(v1, "Muse.Root.exe"), "");
+    File.WriteAllText(Path.Combine(v1, "Uninstall.exe"), "");
+    File.WriteAllText(Path.Combine(v2, "Muse.Root.exe"), "");
+    File.WriteAllText(Path.Combine(v2, "Muse.NewHelper.exe"), "");
+
+    string activeDir = v1;
+    MsixPackageHelper.TestInstallLocationsOverride = pfn => pfn == "Facebook.Muse_8xx8rvfyw5nnt" ? [activeDir] : [];
+    try
+    {
+        var targets = new ProtectedTarget[]
+        {
+            new() { Name = "Meta Muse", Path = "Facebook.Muse_8xx8rvfyw5nnt", IsPackage = true, Enabled = true }
+        };
+        var idx1 = TargetIndex.Scan(targets);
+        var items1 = idx1.Select(targets);
+        Assert(idx1.Errors.Length == 0 && items1.Length == 2);
+        Assert(items1.Contains(Path.Combine(v1, "Muse.Root.exe"), StringComparer.OrdinalIgnoreCase));
+        Assert(items1.Contains("msix:Facebook.Muse_8xx8rvfyw5nnt", StringComparer.OrdinalIgnoreCase));
+
+        // Simulate Microsoft Store auto-update moving install folder to 7.20.0.0
+        activeDir = v2;
+        var idx2 = TargetIndex.Scan(targets);
+        var items2 = idx2.Select(targets);
+        Assert(idx2.Errors.Length == 0 && items2.Length == 3);
+        Assert(items2.Contains(Path.Combine(v2, "Muse.Root.exe"), StringComparer.OrdinalIgnoreCase));
+        Assert(items2.Contains(Path.Combine(v2, "Muse.NewHelper.exe"), StringComparer.OrdinalIgnoreCase));
+        Assert(items2.Contains("msix:Facebook.Muse_8xx8rvfyw5nnt", StringComparer.OrdinalIgnoreCase));
+    }
+    finally { MsixPackageHelper.TestInstallLocationsOverride = null; }
+    return Task.CompletedTask;
+});
+
+await Test("17 AppConfig persists valid IsPackage targets and rejects invalid PackageFamilyName", () =>
+{
+    var cfg = new AppConfig
+    {
+        Targets = [new() { Name = "Meta Muse", Path = "Facebook.Muse_8xx8rvfyw5nnt", IsPackage = true, Enabled = true }]
+    };
+    cfg.Save();
+    var loaded = AppConfig.LoadOrCreateDefault();
+    Assert(loaded.Targets.Count == 1 && loaded.Targets[0].IsPackage && loaded.Targets[0].Path == "Facebook.Muse_8xx8rvfyw5nnt");
+
+    File.WriteAllText(AppConfig.ConfigFilePath, "{\"SchemaVersion\":2,\"Targets\":[{\"Name\":\"Bad\",\"Path\":\"Not A Valid PFN\",\"IsPackage\":true,\"Enabled\":true}],\"Whitelist\":[]}");
+    bool canceled = false;
+    try { AppConfig.LoadOrCreateDefault(_ => false); }
+    catch (OperationCanceledException) { canceled = true; }
+    Assert(canceled);
+    return Task.CompletedTask;
+});
+
+await Test("17 Protection verifies mixed EXE and msix token targets independently", () =>
+{
+    var store = new FakeStore();
+    var engine = new Protection(store);
+    var res = engine.Inspect([@"C:\Apps\Muse.Root.exe", "msix:Facebook.Muse_8xx8rvfyw5nnt"], "test");
+    Assert(res.Full && res.Verified.Length == 2 && res.Active == 8);
+    var cleared = engine.Restore();
+    Assert(cleared.Removed == 8 && cleared.After.Rules.Count == 0);
     return Task.CompletedTask;
 });
 

@@ -18,6 +18,17 @@ internal static class Program
                 args.Contains("--network-test", StringComparer.OrdinalIgnoreCase))
                 return Diagnostics.RunAsync(args.Contains("--network-test", StringComparer.OrdinalIgnoreCase)).GetAwaiter().GetResult();
 
+            int probeIdx = Array.FindIndex(args, a => string.Equals(a, "--wfp-probe", StringComparison.OrdinalIgnoreCase));
+            if (probeIdx >= 0)
+            {
+                string pfn = probeIdx + 1 < args.Length ? args[probeIdx + 1] : "Facebook.Muse_8xx8rvfyw5nnt";
+                var (ok, detail) = WfpFirewallEngine.ProbeMsixTokenRuleSupport(pfn);
+                string line = $"WFP MSIX Token Probe ({pfn}): {(ok ? "PASS" : "FAIL")} · {detail}";
+                Console.WriteLine(line);
+                AppConfig.AppendAuditLog(line);
+                return ok ? 0 : 2;
+            }
+
             using var mutex = new Mutex(true, MutexName, out bool createdNew);
             if (!createdNew)
             {

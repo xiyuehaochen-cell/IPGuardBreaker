@@ -17,15 +17,22 @@ public static class TcpConnectionTerminator
 
     public static string CloseSummary(IEnumerable<string> exePaths)
     {
-        var targetSet = new HashSet<string>(
-            exePaths.Where(p => !string.IsNullOrWhiteSpace(p)).Select(Path.GetFullPath),
-            StringComparer.OrdinalIgnoreCase);
+        var targetSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var targetPackages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in exePaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (MsixPackageHelper.TryParseTargetToken(raw, out var pfn))
+                targetPackages.Add(pfn);
+            else
+                targetSet.Add(Path.GetFullPath(raw));
+        }
 
-        if (targetSet.Count == 0) return "无可核验程序";
+        if (targetSet.Count == 0 && targetPackages.Count == 0) return "无可核验程序";
 
         const uint ERROR_INSUFFICIENT_BUFFER = 122;
         IntPtr buffer = IntPtr.Zero;
-        var pidPathCache = new Dictionary<uint, string?>();
+        var pidInfoCache = new Dictionary<uint, (string? Path, string? PackageFamilyName)>();
         int closedCount = 0, failedCount = 0;
 
         try
@@ -59,13 +66,17 @@ public static class TcpConnectionTerminator
                 if (row.dwState == MIB_TCP_STATE_LISTEN || row.dwOwningPid == 0)
                     continue;
 
-                if (!pidPathCache.TryGetValue(row.dwOwningPid, out var procPath))
+                if (!pidInfoCache.TryGetValue(row.dwOwningPid, out var procInfo))
                 {
-                    procPath = TryGetProcessPath(row.dwOwningPid);
-                    pidPathCache[row.dwOwningPid] = procPath;
+                    var procPath = TryGetProcessPath(row.dwOwningPid);
+                    var procPfn = targetPackages.Count > 0 ? MsixPackageHelper.TryGetProcessPackageFamilyName(row.dwOwningPid) : null;
+                    procInfo = (procPath, procPfn);
+                    pidInfoCache[row.dwOwningPid] = procInfo;
                 }
 
-                if (procPath != null && targetSet.Contains(procPath))
+                bool matched = (procInfo.Path != null && targetSet.Contains(procInfo.Path)) ||
+                               (procInfo.PackageFamilyName != null && targetPackages.Contains(procInfo.PackageFamilyName));
+                if (matched)
                 {
                     var killRow = new MIB_TCPROW
                     {

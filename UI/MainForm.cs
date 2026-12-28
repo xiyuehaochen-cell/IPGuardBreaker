@@ -546,14 +546,16 @@ internal sealed partial class MainForm : Form
         };
         var btnAddExe = CreateModernButton("+ 添加程序 (.exe)", ButtonVariant.Secondary);
         var btnAddDir = CreateModernButton("+ 添加目录 (防更新)", ButtonVariant.Secondary);
+        var btnAddPkg = CreateModernButton("+ 添加商店应用 (MSIX)", ButtonVariant.Secondary);
         var btnQuickScan = CreateModernButton("一键扫描常用 AI / 浏览器", ButtonVariant.Primary);
         var btnRemove = CreateModernButton("删除选中", ButtonVariant.Secondary);
 
         btnAddExe.Click += (_, _) => AddExeTarget();
         btnAddDir.Click += (_, _) => AddDirectoryTarget();
+        btnAddPkg.Click += (_, _) => ShowAddPackageDialog();
         btnQuickScan.Click += (_, _) => ShowQuickAddDialog();
         btnRemove.Click += (_, _) => RemoveSelectedTargets();
-        toolbar.Controls.AddRange([btnAddExe, btnAddDir, btnQuickScan, btnRemove]);
+        toolbar.Controls.AddRange([btnAddExe, btnAddDir, btnAddPkg, btnQuickScan, btnRemove]);
 
         _lvTargets = CreateCleanListView(checkBoxes: true);
         _lvTargets.ItemCheck += (_, e) =>
@@ -1887,25 +1889,126 @@ internal sealed partial class MainForm : Form
         OfferReapplyIfTripped([_config.Targets[^1]]);
     }
 
+    private void ShowAddPackageDialog()
+    {
+        var discovered = MsixPackageHelper.DiscoverPackages()
+            .Where(p => !_config.Targets.Any(t => t.IsPackage && string.Equals(t.Path, p.PackageFamilyName, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+
+        if (discovered.Count == 0)
+        {
+            var manualPfn = PromptText(
+                "添加商店应用 (MSIX)",
+                "未自动检测到其他未添加的商店应用。\n可手动输入 PackageFamilyName（例如 Facebook.Muse_8xx8rvfyw5nnt）：",
+                "");
+            if (string.IsNullOrWhiteSpace(manualPfn)) return;
+            manualPfn = manualPfn.Trim();
+            if (!MsixPackageHelper.IsValidPackageFamilyName(manualPfn))
+            {
+                MessageBox.Show(this, "包家族名格式不正确（例如 Facebook.Muse_8xx8rvfyw5nnt）。", "格式错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (_config.Targets.Any(t => t.IsPackage && string.Equals(t.Path, manualPfn, StringComparison.OrdinalIgnoreCase)))
+                return;
+            var name = PromptText("显示名称", "为该商店应用设置保护名称：", $"{manualPfn.Split('_')[0]} (商店应用)");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            _config.Targets.Add(new ProtectedTarget { Name = name.Trim(), Path = manualPfn, IsDirectory = false, IsPackage = true, Enabled = true });
+            SaveConfig();
+            ScheduleScan();
+            AppendLog($"已添加商店应用包级保护: {name.Trim()} ({manualPfn})", Color.LightSkyBlue);
+            OfferReapplyIfTripped([_config.Targets[^1]]);
+            return;
+        }
+
+        using var picker = new Form
+        {
+            Text = "选择要加入包级保护的商店应用 (MSIX)",
+            Font = Font,
+            AutoScaleMode = AutoScaleMode.Dpi,
+            ClientSize = new Size(620, 360),
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = _palette.CardBg,
+            ForeColor = _palette.TextPrimary,
+            Padding = new Padding(14)
+        };
+        var hint = new Label
+        {
+            Text = "商店应用按 PackageFamilyName 跟踪：自动适配版本更新，并覆盖应用拉起的 WebView2 子进程（不误伤 Clash UI）。",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            MaximumSize = new Size(580, 0),
+            ForeColor = _palette.TextMuted,
+            Padding = new Padding(0, 0, 0, 8)
+        };
+        var clb = new CheckedListBox
+        {
+            Dock = DockStyle.Fill,
+            CheckOnClick = true,
+            BackColor = _palette.InputBg,
+            ForeColor = _palette.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        foreach (var item in discovered) clb.Items.Add($"{item.DisplayName}  —  {item.PackageFamilyName}", false);
+        var btnOk = new Button
+        {
+            Text = "添加所选商店应用",
+            Dock = DockStyle.Bottom,
+            Height = 38,
+            DialogResult = DialogResult.OK,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = _palette.Accent,
+            ForeColor = Color.White,
+            Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold)
+        };
+        btnOk.FlatAppearance.BorderSize = 0;
+        picker.Controls.AddRange([clb, hint, btnOk]);
+
+        if (picker.ShowDialog(this) != DialogResult.OK) return;
+
+        int added = 0;
+        for (int i = 0; i < clb.Items.Count; i++)
+        {
+            if (clb.GetItemChecked(i))
+            {
+                var p = discovered[i];
+                _config.Targets.Add(new ProtectedTarget { Name = p.DisplayName, Path = p.PackageFamilyName, IsDirectory = false, IsPackage = true, Enabled = true });
+                added++;
+            }
+        }
+        if (added > 0)
+        {
+            SaveConfig();
+            ScheduleScan();
+            AppendLog($"新增 {added} 项商店应用包级保护。", Color.LightSkyBlue);
+            OfferReapplyIfTripped(_config.Targets.TakeLast(added).ToList());
+        }
+    }
+
     private void ShowQuickAddDialog()
     {
         var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         var progFiles86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
 
-        var candidates = new (string Name, string Path, bool IsDir)[]
+        var candidates = new List<(string Name, string Path, bool IsDir, bool IsPkg)>
         {
-            ("Google Chrome 浏览器", Path.Combine(progFiles, "Google", "Chrome", "Application", "chrome.exe"), false),
-            ("Google Chrome Beta", Path.Combine(progFiles, "Google", "Chrome Beta", "Application", "chrome.exe"), false),
-            ("Microsoft Edge 浏览器", Path.Combine(progFiles86, "Microsoft", "Edge", "Application", "msedge.exe"), false),
-            ("Claude 桌面端", Path.Combine(localApp, "AnthropicClaude"), true),
-            ("Cursor IDE", Path.Combine(localApp, "Programs", "cursor"), true),
-            ("ChatGPT 桌面端", Path.Combine(localApp, "OpenAI", "ChatGPT"), true),
-            ("VS Code", Path.Combine(localApp, "Programs", "Microsoft VS Code"), true)
+            ("Google Chrome 浏览器", Path.Combine(progFiles, "Google", "Chrome", "Application", "chrome.exe"), false, false),
+            ("Google Chrome Beta", Path.Combine(progFiles, "Google", "Chrome Beta", "Application", "chrome.exe"), false, false),
+            ("Microsoft Edge 浏览器", Path.Combine(progFiles86, "Microsoft", "Edge", "Application", "msedge.exe"), false, false),
+            ("Claude 桌面端", Path.Combine(localApp, "AnthropicClaude"), true, false),
+            ("Cursor IDE", Path.Combine(localApp, "Programs", "cursor"), true, false),
+            ("ChatGPT 桌面端", Path.Combine(localApp, "OpenAI", "ChatGPT"), true, false),
+            ("VS Code", Path.Combine(localApp, "Programs", "Microsoft VS Code"), true, false)
         };
 
+        foreach (var pkg in MsixPackageHelper.DiscoverPackages())
+            candidates.Add((pkg.DisplayName, pkg.PackageFamilyName, false, true));
+
         var available = candidates
-            .Where(c => (c.IsDir ? Directory.Exists(c.Path) : File.Exists(c.Path)) &&
+            .Where(c => (c.IsPkg || (c.IsDir ? Directory.Exists(c.Path) : File.Exists(c.Path))) &&
                         !_config.Targets.Any(t => string.Equals(t.Path, c.Path, StringComparison.OrdinalIgnoreCase)))
             .ToList();
 
@@ -1960,14 +2063,14 @@ internal sealed partial class MainForm : Form
             if (clb.GetItemChecked(i))
             {
                 var c = available[i];
-                _config.Targets.Add(new ProtectedTarget { Name = c.Name, Path = c.Path, IsDirectory = c.IsDir, Enabled = true });
+                _config.Targets.Add(new ProtectedTarget { Name = c.Name, Path = c.Path, IsDirectory = c.IsDir, IsPackage = c.IsPkg, Enabled = true });
                 added++;
             }
         }
         if (added > 0)
         {
             SaveConfig();
-            RefreshTargetList();
+            ScheduleScan();
             AppendLog($"通过一键扫描新增 {added} 项保护目标。", Color.LightSkyBlue);
             OfferReapplyIfTripped(_config.Targets.TakeLast(added).ToList());
         }

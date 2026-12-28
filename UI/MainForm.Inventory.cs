@@ -11,30 +11,37 @@ internal sealed partial class MainForm
     {
         if (_closing) return;
         var desired = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var target in targets.Where(t => t.Enabled && t.IsDirectory))
+        foreach (var target in targets.Where(t => t.Enabled && (t.IsDirectory || t.IsPackage)))
         {
-            try
+            var watchDirs = target.IsPackage
+                ? Core.MsixPackageHelper.GetInstallLocations(target.Path)
+                : [Path.GetFullPath(Environment.ExpandEnvironmentVariables(target.Path.Trim()))];
+
+            foreach (var path in watchDirs)
             {
-                string path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(target.Path.Trim()));
-                if (path.StartsWith(@"\\") || !Directory.Exists(path) || !desired.Add(path) ||
-                    _watchers.ContainsKey(path)) continue;
-                var watcher = new FileSystemWatcher(path, "*.exe")
+                try
                 {
-                    IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
-                };
-                void InvalidateIndex(object _, FileSystemEventArgs __) => Interlocked.Exchange(ref _inventoryDirty, 1);
-                watcher.Created += InvalidateIndex;
-                watcher.Renamed += InvalidateIndex;
-                watcher.Deleted += InvalidateIndex;
-                watcher.Error += (_, _) => Interlocked.Exchange(ref _inventoryDirty, 1);
-                try { watcher.EnableRaisingEvents = true; }
-                catch { watcher.Dispose(); throw; }
-                _watchers.Add(path, watcher);
-            }
-            catch (Exception e)
-            {
-                // Periodic reconciliation remains active even without filesystem notifications.
-                AppendLog($"目录通知不可用，继续定期核对 · {e.Message}", Color.SandyBrown);
+                    if (path.StartsWith(@"\\") || !Directory.Exists(path) || !desired.Add(path) ||
+                        _watchers.ContainsKey(path)) continue;
+                    var watcher = new FileSystemWatcher(path, "*.exe")
+                    {
+                        IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName
+                    };
+                    void InvalidateIndex(object _, FileSystemEventArgs __) => Interlocked.Exchange(ref _inventoryDirty, 1);
+                    watcher.Created += InvalidateIndex;
+                    watcher.Renamed += InvalidateIndex;
+                    watcher.Deleted += InvalidateIndex;
+                    watcher.Error += (_, _) => Interlocked.Exchange(ref _inventoryDirty, 1);
+                    try { watcher.EnableRaisingEvents = true; }
+                    catch { watcher.Dispose(); throw; }
+                    _watchers.Add(path, watcher);
+                }
+                catch (Exception e)
+                {
+                    // Periodic reconciliation remains active even without filesystem notifications.
+                    if (!target.IsPackage)
+                        AppendLog($"目录通知不可用，继续定期核对 · {e.Message}", Color.SandyBrown);
+                }
             }
         }
         foreach (var path in _watchers.Keys.Except(desired, StringComparer.OrdinalIgnoreCase).ToList())

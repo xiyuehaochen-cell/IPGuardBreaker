@@ -65,7 +65,7 @@ internal sealed partial class MainForm
             : "\n冲突 VPN　未检测到活跃校园/企业 VPN";
         string msg = $"{_health.Text}\n\n最近成功　{probe?.IpAddress ?? "无"}　{probe?.CheckedAt:MM-dd HH:mm:ss}\n" +
             $"本轮耗时　{_monitor.LastDuration.TotalSeconds:0.00} 秒\n归属地来源　{lookup}\n系统规则　{verified}{vpnLine}\n" +
-            "熔断已覆盖 IPv4/IPv6 出站连接与入站响应四层规则。已有 IPv6 和 UDP 会话未核验。";
+            "熔断已覆盖 IPv4/IPv6 出站连接与入站响应四层规则；商店应用同步覆盖包内程序与 WIN://SYSAPPID 令牌（含内嵌 WebView2）。已有 IPv6 和 UDP 会话未核验。";
         if (_isTripped) msg += $"\n触发原因　{_config.LastTripReason ?? "见日志"}";
         if (_inspection.Warnings.Count > 0) msg += "\n" + string.Join("\n", _inspection.Warnings.Take(3));
         if (_saveError != null) msg += "\n配置未保存　" + _saveError;

@@ -76,11 +76,14 @@ internal sealed partial class MainForm
                 int covered = paths.Count(p => _inspection.Verified.Contains(p, StringComparer.OrdinalIgnoreCase));
                 string state = !_inspection.Known ? "待核验" : !_isTripped ? "待命" :
                     included || covered > 0 ? $"{covered}/{paths.Length} 已覆盖" : t.Enabled ? "下次生效" : "未启用";
+                string tooltip = t.IsPackage
+                    ? $"{t.Path}\n微软商店/MSIX 包级保护：自动追踪版本更新，并按 WIN://SYSAPPID 覆盖内嵌 WebView2"
+                    : t.Path;
                 var row = new ListViewItem(t.Name + (next ? "" : "（仅本次）"))
                 {
-                    Checked = next && t.Enabled, Tag = next ? t : null, ToolTipText = t.Path
+                    Checked = next && t.Enabled, Tag = next ? t : null, ToolTipText = tooltip
                 };
-                row.SubItems.Add(t.IsDirectory ? "目录" : "文件");
+                row.SubItems.Add(t.IsPackage ? "商店包" : t.IsDirectory ? "目录" : "文件");
                 row.SubItems.Add(paths.Length.ToString());
                 row.SubItems.Add(state);
                 row.SubItems.Add(t.Path);
